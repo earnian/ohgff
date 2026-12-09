@@ -1,15 +1,10 @@
+
 name: VPN Gate Node Check
 
-# 模板仓库默认不配置定时任务：需要自动更新时，把下面的注释替换成你自己的 cron。
-# 注意：GitHub 调度最小间隔约 5 分钟，但通常会延迟几分钟；仓库连续 60 天无提交会让定时任务自动停用。
-#
-# on:
-#   schedule:
-#     - cron: '*/30 * * * *'
-
+# 每天北京时间 17:00 自动检测一次（UTC 09:00）
 on:
   schedule:
-    - cron: '0 9 * * *'   # 每天北京时间 17:00（UTC 09:00）
+    - cron: '0 9 * * *'
   workflow_dispatch:
     inputs:
       max_nodes:
@@ -17,9 +12,9 @@ on:
         required: false
         default: '0'
       concurrency:
-        description: '并发数（建议 16–32）'
+        description: '并发数（建议先保持 5，降低 Worker 请求压力）'
         required: false
-        default: '32'
+        default: '5'
       timeout:
         description: '单节点检测超时（秒）'
         required: false
@@ -67,7 +62,7 @@ jobs:
       - name: Run pipeline
         env:
           CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
-          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '32' }}
+          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '5' }}
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '0' }}
           MIN_SUCCESS_RATIO: '0'

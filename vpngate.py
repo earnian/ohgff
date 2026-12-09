@@ -2,10 +2,13 @@
 """VPN Gate SSTP 节点检测流水线（模板仓库）。
 
 流程:
-  1. 抓取 VPN Gate 原始节点（官方 API，失败回退 GitHub 镜像）
-  2. 只保留带 TCP 入口的 SSTP 节点（VPN Gate 的 TCP 端口即 SSTP 端口）
+  1. 独立抓取四个原始来源（官方 API / 官方主站 / GitHub 镜像 / 网站 A），
+     任一来源失败不影响其他来源；合并后统一去重
+  2. 只保留带 TCP 入口的 SSTP 节点（VPN Gate 的 TCP 端口即 SSTP 端口；
+     网站 A 与官方主站可能直接给 host:port）
   3. 去重 → 按 Ping 预排序 →（可选）截断
-  4. 并发调用检测 Worker
+  4. 并发调用检测 Worker（网站 A 的 score/kind/alive 字段不参与过滤，
+     最终可用性由 Worker 复检决定）
   5. 合并静态优选域名与优选 API 端点
   6. 生成 public/data.json + public/index.html + public/nodes.txt
 
@@ -26,6 +29,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from html import unescape
+from html.parser import HTMLParser
 from typing import Any, Iterable
 from urllib.parse import quote, urlsplit
 
@@ -48,9 +53,13 @@ SCHEMA_VERSION = 1
 
 # VPN Gate 没有 HTTPS 接口，官方 API 只提供 HTTP。
 DEFAULT_VPNGATE_API = "http://www.vpngate.net/api/iphone/"
+# 官方主站列表页：包含 MS-SSTP 主机名与 TCP 端口
+DEFAULT_VPNGATE_WEB = "https://www.vpngate.net/"
 DEFAULT_VPNGATE_MIRROR = (
     "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json"
 )
+# 网站 A：直接提供 SSTP 主机名与端口
+DEFAULT_SSTP_API = "https://sstp.5671234.xyz/api/latest"
 DEFAULT_OPTIMAL_API = "https://cf.090227.xyz/ct?ips=6&port=443"
 
 # 占位符检测：命中任意一个就认为用户还没配置
@@ -274,7 +283,9 @@ def derive_nodes_url() -> str:
 @dataclass(frozen=True)
 class Config:
     vpngate_api: str
+    vpngate_web: str
     vpngate_mirror: str
+    sstp_api: str
     worker_base: str
     concurrency: int
     check_timeout: float
@@ -308,7 +319,9 @@ class Config:
 
         return cls(
             vpngate_api=os.environ.get("VPNGATE_API", DEFAULT_VPNGATE_API),
+            vpngate_web=os.environ.get("VPNGATE_WEB", DEFAULT_VPNGATE_WEB),
             vpngate_mirror=os.environ.get("VPNGATE_MIRROR", DEFAULT_VPNGATE_MIRROR),
+            sstp_api=os.environ.get("SSTP_API", DEFAULT_SSTP_API),
             worker_base=worker_base,
             concurrency=_env_int("CHECK_CONCURRENCY", 32, minimum=1),
             check_timeout=_env_float("CHECK_TIMEOUT", 25.0, minimum=1.0),
@@ -355,29 +368,79 @@ def make_session(pool_size: int = 32, retries: int = 2) -> requests.Session:
 # 数据抓取与解析
 # ---------------------------------------------------------------------------
 def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str, Any]], str]:
+    """四个来源独立尝试；任一来源失败不影响其他来源。合并后统一去重。
+
+    与旧版“主源失败才回退”的模式不同：这里每个来源都会各自抓一次，
+    成功且有数据即进入合并池，重复条目后续在 dedupe_nodes 里按 (host,port) 去掉。
+    """
+    gathered: list[tuple[str, list[dict[str, Any]]]] = []
+
+    # 1) 官方 API（CSV）
     try:
-        log("VPN GATE", f"获取官方 API: {cfg.vpngate_api}")
+        log("VPN GATE", f"尝试 官方 API: {cfg.vpngate_api}")
         resp = session.get(cfg.vpngate_api, timeout=cfg.http_timeout)
         resp.raise_for_status()
         rows = parse_csv(resp.text)
         if rows:
-            log("VPN GATE", f"主源(官方 API) 获取到 {len(rows)} 个原始节点")
-            return rows, "vpngate.net/api/iphone"
-        raise RuntimeError("官方 API 返回 0 行数据")
-    except Exception as exc:  # noqa: BLE001 - 需要降级到镜像
+            log("VPN GATE", f"官方 API 获取到 {len(rows)} 个原始节点")
+            gathered.append(("vpngate.net/api/iphone", rows))
+        else:
+            log("VPN GATE", "官方 API 返回 0 行数据")
+    except Exception as exc:  # noqa: BLE001 - 单个来源失败不影响整体
         log("VPN GATE", f"官方 API 获取失败: {exc}")
 
+    # 2) 官方主站 HTML（MS-SSTP 列含 hostname 与 TCP 端口）
     try:
-        log("VPN GATE", f"回退镜像: {cfg.vpngate_mirror}")
+        log("VPN GATE", f"尝试 官方主站: {cfg.vpngate_web}")
+        resp = session.get(cfg.vpngate_web, timeout=cfg.http_timeout)
+        resp.raise_for_status()
+        rows = parse_vpngate_website(resp.text)
+        if rows:
+            log("VPN GATE", f"官方主站获取到 {len(rows)} 个 SSTP 候选")
+            gathered.append(("vpngate.net/website", rows))
+        else:
+            log("VPN GATE", "官方主站未解析出 SSTP 候选")
+    except Exception as exc:  # noqa: BLE001
+        log("VPN GATE", f"官方主站获取失败: {exc}")
+
+    # 3) GitHub 镜像（JSON）
+    try:
+        log("VPN GATE", f"尝试 镜像: {cfg.vpngate_mirror}")
         resp = session.get(cfg.vpngate_mirror, timeout=cfg.http_timeout)
         resp.raise_for_status()
         rows = parse_mirror_json(resp.json())
         if rows:
-            log("VPN GATE", f"回退源(镜像) 获取到 {len(rows)} 个原始节点")
-            return rows, "github-mirror"
+            log("VPN GATE", f"镜像获取到 {len(rows)} 个原始节点")
+            gathered.append(("github-mirror", rows))
+        else:
+            log("VPN GATE", "镜像返回 0 行数据")
     except Exception as exc:  # noqa: BLE001
-        log("VPN GATE", f"回退镜像也失败: {exc}")
-    die("VPN GATE", "官方 API 与回退镜像均不可用，数据源完全失败")
+        log("VPN GATE", f"镜像获取失败: {exc}")
+
+    # 4) 网站 A（直接提供 host:port）
+    try:
+        log("VPN GATE", f"尝试 网站 A: {cfg.sstp_api}")
+        resp = session.get(cfg.sstp_api, timeout=cfg.http_timeout)
+        resp.raise_for_status()
+        rows = parse_sstp_api(resp.json())
+        if rows:
+            log("VPN GATE", f"网站 A 获取到 {len(rows)} 个 SSTP 候选")
+            gathered.append(("sstp.5671234.xyz", rows))
+        else:
+            log("VPN GATE", "网站 A 未解析出 SSTP 候选")
+    except Exception as exc:  # noqa: BLE001
+        log("VPN GATE", f"网站 A 获取失败: {exc}")
+
+    if not gathered:
+        die("VPN GATE", "四个数据源均获取失败，无可用数据")
+
+    merged: list[dict[str, Any]] = []
+    for _name, rows in gathered:
+        merged.extend(rows)
+
+    source_names = "+".join(name for name, _ in gathered)
+    log("VPN GATE", f"数据源: {source_names}, 合并后共 {len(merged)} 个原始节点")
+    return merged, source_names
 
 
 def parse_csv(text: str) -> list[dict[str, Any]]:
@@ -495,6 +558,246 @@ def parse_mirror_json(data: Any) -> list[dict[str, Any]]:
     return rows
 
 
+class VPNGateHTMLParser(HTMLParser):
+    """提取 VPN Gate 官方服务器列表中的表格行（<tr>/<td> 结构）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: list[list[str]] = []
+        self.current_row: list[str] | None = None
+        self.current_cell: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "tr":
+            self.current_row = []
+        elif tag == "td" and self.current_row is not None:
+            self.current_cell = []
+        elif tag == "br" and self.current_cell is not None:
+            self.current_cell.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self.current_cell is not None:
+            self.current_cell.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "td" and self.current_cell is not None and self.current_row is not None:
+            value = " ".join("".join(self.current_cell).split())
+            self.current_row.append(value)
+            self.current_cell = None
+        elif tag == "tr" and self.current_row is not None:
+            if self.current_row:
+                self.rows.append(self.current_row)
+            self.current_row = None
+
+
+def parse_vpngate_website(html_text: str) -> list[dict[str, Any]]:
+    """从官方主站 HTML 提取 MS-SSTP 主机名与端口。
+
+    匹配格式：
+      - "SSTP Hostname : public-vpn-153.opengw.net:995"
+      - "SSTP Hostname : public-vpn-153.opengw.net"（端口另在 "SSTP Port : NNNN"）
+    """
+    parser = VPNGateHTMLParser()
+    parser.feed(html_text)
+
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for cells in parser.rows:
+        text = unescape(" | ".join(cells))
+        match = re.search(
+            r"SSTP\s+Hostname\s*:\s*"
+            r"([A-Za-z0-9.\-]+(?::\d{1,5})?)",
+            text,
+            re.I,
+        )
+        if not match:
+            continue
+
+        raw_host = match.group(1).strip()
+        endpoint = normalize_endpoint(raw_host)
+        if not endpoint:
+            continue
+        host, port_text = endpoint.rsplit(":", 1)
+        port = int(port_text)
+
+        # 主机名本身没带端口时，从单独的 "SSTP Port : NNNN" 提取
+        if ":" not in raw_host:
+            port_match = re.search(r"SSTP\s+Port\s*:\s*(\d{1,5})", text, re.I)
+            if port_match:
+                try:
+                    p = int(port_match.group(1))
+                    if 1 <= p <= 65535:
+                        port = p
+                except ValueError:
+                    pass
+
+        host = host.strip("[]").lower()
+        if not host:
+            continue
+
+        ip_match = re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", text)
+        ip = ip_match.group(0) if ip_match else host
+
+        # 行内国家名通常是第 2 个 cell（cells[0] 是序号），代码用 [XX] 形式兜底
+        country_long = ""
+        if len(cells) >= 2:
+            candidate = cells[1].strip()
+            if candidate and not candidate.isdigit():
+                country_long = candidate
+        code_match = re.search(r"\[([A-Z]{2})\]", text)
+        country_short = code_match.group(1) if code_match else ""
+
+        key = (host, port)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        rows.append(
+            {
+                "host": host,
+                "ip": ip,
+                "country_long": country_long,
+                "country_short": country_short,
+                "config_b64": "",
+                "ping": None,
+                "score": None,
+                "direct_port": port,
+            }
+        )
+    return rows
+
+
+def _extract_host_port(item: dict[str, Any]) -> tuple[str, int] | None:
+    """从网站 A 的一条记录里解析 (host, port)，失败返回 None。
+
+    不依赖 score/kind/alive 字段——它们只是元信息，不参与过滤。
+    """
+    raw_host = ""
+    for key in ("host", "hostname", "server", "address", "domain", "endpoint"):
+        value = item.get(key)
+        if value:
+            raw_host = str(value).strip()
+            break
+    if not raw_host:
+        return None
+
+    raw_port: int | None = None
+    for key in ("port", "sstp_port", "tcp_port", "server_port"):
+        value = item.get(key)
+        if value is None:
+            continue
+        try:
+            p = int(str(value).strip())
+        except (TypeError, ValueError):
+            continue
+        if 1 <= p <= 65535:
+            raw_port = p
+            break
+
+    host_part = raw_host
+    if raw_host.startswith("[") and "]:" in raw_host:
+        ep = normalize_endpoint(raw_host)
+        if ep:
+            h, p = ep.rsplit(":", 1)
+            host_part = h.strip("[]")
+            if raw_port is None:
+                raw_port = int(p)
+    elif not raw_host.startswith("[") and raw_host.count(":") == 1:
+        h, p = raw_host.rsplit(":", 1)
+        if p.isdigit():
+            try:
+                port_int = int(p)
+            except ValueError:
+                port_int = 0
+            if 1 <= port_int <= 65535:
+                host_part = h
+                if raw_port is None:
+                    raw_port = port_int
+
+    if raw_port is None:
+        return None
+    host_part = host_part.strip("[]")
+    if not host_part:
+        return None
+    return host_part, raw_port
+
+
+def parse_sstp_api(data: Any) -> list[dict[str, Any]]:
+    """解析网站 A 返回的节点数据。
+
+    兼容顶层 list 以及 {"nodes"/"data"/"servers"/"items"/"list"/"result"/"results": [...]}。
+    只按 host/port 有效性过滤；score/kind/alive 原样忽略，不做使用条件。
+    """
+    items: list[Any] = []
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        for key in ("nodes", "data", "servers", "items", "list", "result", "results"):
+            value = data.get(key)
+            if isinstance(value, list):
+                items = value
+                break
+        if not items and any(
+            k in data for k in ("host", "hostname", "server", "address", "domain", "endpoint")
+        ):
+            items = [data]
+
+    rows: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        parsed = _extract_host_port(item)
+        if not parsed:
+            continue
+        host, port = parsed
+
+        ip = ""
+        for key in ("ip", "ipv4", "address_ip", "public_ip"):
+            value = item.get(key)
+            if value:
+                ip = str(value).strip()
+                break
+
+        country_long = ""
+        for key in ("country", "country_long", "country_name", "countryLong"):
+            value = item.get(key)
+            if value:
+                country_long = str(value).strip()
+                break
+
+        country_short = ""
+        for key in ("country_code", "country_short", "countryShort", "cc", "iso_code"):
+            value = item.get(key)
+            if value:
+                country_short = str(value).strip().upper()
+                break
+
+        def as_int(*keys: str) -> int | None:
+            for key in keys:
+                value = item.get(key)
+                if value is None:
+                    continue
+                try:
+                    return int(str(value).strip())
+                except (TypeError, ValueError):
+                    continue
+            return None
+
+        rows.append(
+            {
+                "host": host,
+                "ip": ip or host,
+                "country_long": country_long,
+                "country_short": country_short,
+                "config_b64": "",
+                "ping": as_int("ping", "latency", "response_time"),
+                "score": as_int("score"),
+                "direct_port": port,
+            }
+        )
+    return rows
+
+
 # ---------------------------------------------------------------------------
 # 筛选 SSTP 节点
 # ---------------------------------------------------------------------------
@@ -521,29 +824,46 @@ class Node:
 
 
 def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
+    """把原始行统一转成 SSTP Node。
+
+    优先使用直接给出的 host:port（网站 A / 官方主站），否则回退到 OpenVPN 配置
+    中 proto tcp 的 remote 入口（官方 API / GitHub 镜像）。
+    """
     nodes: list[Node] = []
     for row in rows:
-        config_b64 = row.get("config_b64") or ""
-        if not config_b64:
-            continue
-        try:
-            config = base64.b64decode(config_b64, validate=False).decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001
-            continue
-        if not _PROTO_TCP_RE.search(config):
-            continue
-        match = _REMOTE_RE.search(config)
-        if not match:
-            continue
-        port = int(match.group(2))
-        if not 1 <= port <= 65535:
-            continue
-
         host = (row.get("host") or "").strip().lower()
         if not host:
             continue
-        # VPN Gate 主机名有时是 public-vpn-153，有时已是完整域名
-        if "." not in host:
+
+        direct_port = row.get("direct_port")
+        port: int | None = None
+        if direct_port:
+            try:
+                port = int(direct_port)
+            except (TypeError, ValueError):
+                continue
+            if not 1 <= port <= 65535:
+                continue
+        else:
+            config_b64 = row.get("config_b64") or ""
+            if not config_b64:
+                continue
+            try:
+                config = base64.b64decode(config_b64, validate=False).decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001
+                continue
+            if not _PROTO_TCP_RE.search(config):
+                continue
+            match = _REMOTE_RE.search(config)
+            if not match:
+                continue
+            port = int(match.group(2))
+            if not 1 <= port <= 65535:
+                continue
+
+        # VPN Gate 主机名有时是 public-vpn-153，有时已是完整域名；
+        # IPv6 字面量（含冒号）不补后缀。
+        if "." not in host and ":" not in host:
             host = f"{host}.opengw.net"
 
         nodes.append(

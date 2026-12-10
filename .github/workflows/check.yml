@@ -167,6 +167,21 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           JOB_STATUS: ${{ job.status }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GENERATED_AT: ${{ steps.pipeline.outputs.generated_at }}
+          DURATION_S: ${{ steps.pipeline.outputs.duration_s }}
+          RAW_NODES: ${{ steps.pipeline.outputs.raw_nodes }}
+          SSTP_NODES: ${{ steps.pipeline.outputs.sstp_nodes }}
+          CHECKED: ${{ steps.pipeline.outputs.checked }}
+          SUCCESS: ${{ steps.pipeline.outputs.success }}
+          FAILED: ${{ steps.pipeline.outputs.failed }}
+          COUNTRIES: ${{ steps.pipeline.outputs.countries }}
+          RESIDENTIAL: ${{ steps.pipeline.outputs.residential }}
+          DATACENTER: ${{ steps.pipeline.outputs.datacenter }}
+          UNKNOWN: ${{ steps.pipeline.outputs.unknown }}
+          NODES_COUNT: ${{ steps.pipeline.outputs.nodes_count }}
+          WORKER_ERRORS: ${{ steps.pipeline.outputs.worker_errors }}
+          TIMED_OUT: ${{ steps.pipeline.outputs.timed_out }}
+          COUNTRY_SUMMARY: ${{ steps.pipeline.outputs.country_summary }}
         shell: bash
         run: |
           if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then
@@ -175,15 +190,45 @@ jobs:
           fi
 
           if [[ "$JOB_STATUS" == "success" ]]; then
-            message="VPN Gate 节点更新成功 ✅"
+            heading="<b>VPN Gate 节点更新完成</b> ✅"
+            ending="订阅文件已成功发布，订阅地址及文件路径不在通知中展示。"
           else
-            message=$(cat <<EOF
-          <b>VPN Gate 节点更新失败</b> ❌
-          请留意并检查运行日志：
-          <a href="${RUN_URL}">打开本次运行详情</a>
+            heading="<b>VPN Gate 节点更新失败</b> ❌"
+            ending="请留意本次运行，并检查失败原因："
+            ending+=$'\n<a href="'"${RUN_URL}"'">查看本次运行详情</a>'
+          fi
+
+          message=$(cat <<EOF
+          ${heading}
+
+          <b>更新时间：</b>${GENERATED_AT:-未完成}
+          <b>本次耗时：</b>${DURATION_S:-0} 秒
+
+          <b>节点采集与检测</b>
+          • 原始节点：${RAW_NODES:-0} 个
+          • 解析 SSTP 节点：${SSTP_NODES:-0} 个
+          • 实际检测：${CHECKED:-0} 个
+          • 检测成功：${SUCCESS:-0} 个
+          • 检测失败：${FAILED:-0} 个
+          • 可用国家/地区：${COUNTRIES:-0} 个
+
+          <b>可用节点类型</b>
+          • 家宽节点：${RESIDENTIAL:-0} 个
+          • 数据中心节点：${DATACENTER:-0} 个
+          • 类型未识别：${UNKNOWN:-0} 个
+
+          <b>最终订阅节点：${NODES_COUNT:-0} 个</b>
+
+          <b>各国家/地区可用节点分布</b>
+          ${COUNTRY_SUMMARY:-暂无国家/地区统计}
+
+          <b>检测异常</b>
+          • Worker 请求异常：${WORKER_ERRORS:-0} 个
+          • 检测超时：${TIMED_OUT:-0} 个
+
+          ${ending}
           EOF
           )
-          fi
 
           curl --silent --show-error --fail --max-time 15 \
             --output /dev/null \

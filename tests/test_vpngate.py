@@ -277,7 +277,6 @@ def test_build_outputs_stats_and_country_grouping():
         results=results,
         raw_count=10,
         sstp_count=8,
-        source="vpngate.net/api/iphone",
         worker_host="worker.example.com",
         duration_s=12.34,
         timed_out=0,

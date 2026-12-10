@@ -95,6 +95,7 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
     monkeypatch.setenv("CHECK_WORKER", f"{base}/check?sstp=vpn:vpn@")
     monkeypatch.setenv("PUBLIC_DIR", str(public_dir))
     monkeypatch.setenv("OPTIMAL_API", "")
+    monkeypatch.setenv("SUBSCRIPTION_KEY", "a" * 64)
     monkeypatch.setenv("EDGE_HOSTS", "edge.example.com:443")
     monkeypatch.setenv("CHECK_CONCURRENCY", "2")
     monkeypatch.setenv("CHECK_TIMEOUT", "5")
@@ -116,28 +117,22 @@ def prepare_env(monkeypatch, base: str, public_dir, **extra):
             monkeypatch.delenv(key, raising=False)
 
 
-def test_main_generates_all_artifacts(server, monkeypatch, tmp_path):
+def test_main_generates_only_keyed_subscription(server, monkeypatch, tmp_path):
     base = server(make_csv(), CHECK_OK)
     prepare_env(monkeypatch, base, tmp_path / "public")
 
     vpngate.main()
 
-    data = json.loads((tmp_path / "public" / "data.json").read_text(encoding="utf-8"))
-    assert data["schema_version"] == 1
-    assert data["stats"]["raw_nodes"] == 2
-    assert data["stats"]["sstp_nodes"] == 1
-    assert data["stats"]["success"] == 1
-    assert data["countries"]["JP"]["count"] == 1
-    assert data["countries"]["JP"]["nodes"][0]["residential"] == "residential"
-    assert data["worker_host"].startswith("127.0.0.1")
-
-    nodes_text = (tmp_path / "public" / "nodes.txt").read_text(encoding="utf-8")
+    public_dir = tmp_path / "public"
+    nodes_path = public_dir / ("a" * 64) / "nodes.txt"
+    assert nodes_path.exists()
+    nodes_text = nodes_path.read_text(encoding="utf-8")
     assert nodes_text.strip() == (
         "edge.example.com:443#日本-住宅-01$sstp://vpn:vpn@public-vpn-1.opengw.net:443"
     )
-
-    html = (tmp_path / "public" / "index.html").read_text(encoding="utf-8")
-    assert "VPN Gate SSTP" in html
+    assert not (public_dir / "nodes.txt").exists()
+    assert not (public_dir / "data.json").exists()
+    assert not (public_dir / "index.html").exists()
 
 
 def test_main_refuses_to_publish_when_all_checks_fail(server, monkeypatch, tmp_path):
@@ -165,7 +160,7 @@ def test_main_fails_fast_without_worker_config(server, monkeypatch, tmp_path):
     assert not (tmp_path / "public").exists()
 
 
-def test_derive_nodes_url_uses_github_repository(monkeypatch):
+def test_derive_nodes_url_does_not_expose_default_github_url(monkeypatch):
     monkeypatch.setenv("GITHUB_REPOSITORY", "someone/gate")
     monkeypatch.delenv("NODES_URL", raising=False)
-    assert vpngate.derive_nodes_url() == "https://someone.github.io/gate/nodes.txt"
+    assert vpngate.derive_nodes_url() == ""

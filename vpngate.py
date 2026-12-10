@@ -1205,10 +1205,12 @@ def write_outputs(
     key = cfg.subscription_key
     if not re.fullmatch(r"[a-f0-9]{64}", key):
         raise ConfigError("订阅密钥未配置或格式不正确")
+    nodes_text = build_nodes_text(data, edge_hosts, cfg)
+    if not nodes_text.strip():
+        raise ConfigError("本次没有符合条件的家宽节点，保留上一次订阅")
     if os.path.isdir(cfg.public_dir):
         shutil.rmtree(cfg.public_dir)
     os.makedirs(cfg.public_dir, exist_ok=True)
-    nodes_text = build_nodes_text(data, edge_hosts, cfg)
     nodes_path = os.path.join(cfg.public_dir, key, "nodes.txt")
     atomic_write_text(nodes_path, nodes_text)
     return "", "", nodes_path, nodes_text

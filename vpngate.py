@@ -22,7 +22,6 @@ from __future__ import annotations
 import base64
 import csv
 import io
-import json
 import os
 import re
 import shutil
@@ -385,7 +384,7 @@ def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str
                 gathered.append(("vpngate.net/api/iphone", rows))
             else:
                 log("VPN GATE", "官方 API 返回 0 行数据")
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             log("VPN GATE", "官方 API 获取失败")
     else:
         log("VPN GATE", "官方 API 已禁用（URL 为空），跳过")
@@ -402,7 +401,7 @@ def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str
                 gathered.append(("vpngate.net/website", rows))
             else:
                 log("VPN GATE", "官方主站未解析出 SSTP 候选")
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             log("VPN GATE", "官方主站获取失败")
     else:
         log("VPN GATE", "官方主站已禁用（URL 为空），跳过")
@@ -419,7 +418,7 @@ def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str
                 gathered.append(("github-mirror", rows))
             else:
                 log("VPN GATE", "镜像返回 0 行数据")
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             log("VPN GATE", "镜像获取失败")
     else:
         log("VPN GATE", "镜像已禁用（URL 为空），跳过")
@@ -436,7 +435,7 @@ def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str
                 gathered.append(("sstp.5671234.xyz", rows))
             else:
                 log("VPN GATE", "网站 A 未解析出 SSTP 候选")
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             log("VPN GATE", "备用节点源获取失败")
     else:
         log("VPN GATE", "网站 A 已禁用（URL 为空），跳过")
@@ -987,7 +986,7 @@ def check_one(
         elif success:
             result["residential"] = "unknown"
         return result
-    except Exception as exc:  # noqa: BLE001 - 单节点失败不影响整体
+    except Exception:  # noqa: BLE001 - 单节点失败不影响整体
         result["error"] = type(exc).__name__
         result["worker_error"] = True
         return result
@@ -1070,7 +1069,7 @@ def fetch_optimal_endpoints(cfg: Config, session: requests.Session) -> list[str]
                     endpoints.append(endpoint)
                     count += 1
             log("OPTIMAL API", f"成功从 API 获取到 {count} 个优选端点")
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             log("OPTIMAL API", "优选入口获取失败")
     return endpoints
 
@@ -1244,9 +1243,7 @@ def main() -> None:
 
     log("VPN GATE", "节点采集与去重完成")
 
-    check_started = time.time()
     results, timed_out = check_all(unique_nodes, session, cfg)
-    elapsed = time.time() - check_started
 
     success = [r for r in results if r.get("success")]
     failed = [r for r in results if not r.get("success")]
@@ -1294,5 +1291,5 @@ if __name__ == "__main__":
         raise
     except KeyboardInterrupt:
         die("INTERRUPT", "已被中断")
-    except Exception as exc:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         die("FATAL", "程序执行失败，请检查受控错误信息。")

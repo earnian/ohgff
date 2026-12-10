@@ -1156,7 +1156,7 @@ def main() -> None:
     session = make_session(pool_size=cfg.concurrency)
     log("CONFIG", "检测参数已加载")
 
-    rows, source_summary = fetch_vpngate(cfg, session)
+    rows, _ = fetch_vpngate(cfg, session)
     raw_count = len(rows)
     if raw_count == 0:
         die("VPN GATE", "VPN Gate 返回 0 个原始节点，拒绝生成空结果")

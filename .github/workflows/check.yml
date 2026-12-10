@@ -137,6 +137,7 @@ jobs:
       # Pages 部署完成后，删除部署所需的临时 Artifact。
       # Artifact 仅在 deploy-pages 消费期间存在，避免在 Actions 运行记录中长期留存 nodes.txt。
       - name: Remove Pages deployment artifacts
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}

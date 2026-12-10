@@ -1,126 +1,98 @@
-
 name: VPN Gate Node Check
-
-# 每天北京时间 17:00 自动检测一次（UTC 09:00）
 on:
   schedule:
     - cron: '0 9 * * *'
   workflow_dispatch:
-    inputs:
-      max_nodes:
-        description: '最多检测多少个节点（0 = 全部）'
-        required: false
-        default: '0'
-      concurrency:
-        description: '并发数（建议先保持 5，降低 Worker 请求压力）'
-        required: false
-        default: '5'
-      timeout:
-        description: '单节点检测超时（秒）'
-        required: false
-        default: '25'
-
 permissions:
+  actions: read
   contents: read
   pages: write
   id-token: write
-
 concurrency:
   group: gate-check
   cancel-in-progress: false
-
 jobs:
+  interval:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+    steps:
+      - name: Check rolling five-day interval
+        id: gate
+        if: github.event_name == 'schedule'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data } = await github.rest.actions.listWorkflowRuns({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'check.yml',
+              status: 'success',
+              per_page: 20
+            });
+            const previous = data.workflow_runs
+              .filter(run => run.id !== context.runId && run.conclusion === 'success' && run.run_started_at)
+              .sort((a, b) => Date.parse(b.run_started_at) - Date.parse(a.run_started_at))[0];
+            const elapsed = previous ? Date.now() - Date.parse(previous.run_started_at) : 5 * 86400000;
+            core.setOutput('should_run', elapsed >= 5 * 86400000 ? 'true' : 'false');
+      - name: Allow manual runs
+        if: github.event_name == 'workflow_dispatch'
+        run: echo "should_run=true" >> "$GITHUB_OUTPUT"
   check:
+    needs: interval
+    if: needs.interval.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: pip
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Validate worker secret
+      - run: pip install -r requirements.txt
+      - name: Validate required secrets
         env:
           DOMAIN: ${{ secrets.DOMAIN }}
+          SUBSCRIPTION_KEY: ${{ secrets.SUBSCRIPTION_KEY }}
+        shell: bash
         run: |
-          if [ -z "${DOMAIN}" ]; then
-            echo "::error::未配置检测地址。请在仓库 Settings → Secrets and variables → Actions 中新增 Secret：DOMAIN（只填 Worker 的 host，例如 abc.workers.dev）"
+          if [[ -z "$DOMAIN" || -z "$SUBSCRIPTION_KEY" ]]; then
+            echo "::error::Required repository secrets are not configured."
             exit 1
           fi
-          echo "检测域名已配置：${DOMAIN}"
-
+          if [[ ! "$SUBSCRIPTION_KEY" =~ ^[a-f0-9]{64}$ ]]; then
+            echo "::error::Subscription key format is invalid."
+            exit 1
+          fi
       - name: Run pipeline
         env:
-          CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
-          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '5' }}
-          CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
-          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '0' }}
+          CHECK_WORKER: https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@
+          SUBSCRIPTION_KEY: ${{ secrets.SUBSCRIPTION_KEY }}
+          CHECK_CONCURRENCY: '5'
+          CHECK_TIMEOUT: '25'
+          MAX_CHECK_NODES: '0'
           MIN_SUCCESS_RATIO: '0'
         run: python vpngate.py
-
       - name: Ensure GitHub Pages is enabled
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
         run: |
-          set -u
           api="https://api.github.com/repos/${GITHUB_REPOSITORY}/pages"
-          auth=(-H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json")
-
-          status=$(curl -sS -o /tmp/pages.json -w '%{http_code}' "${auth[@]}" "${api}")
-          echo "GET ${api} -> ${status}"
-
-          if [ "${status}" = "200" ]; then
-            echo "GitHub Pages 已启用"
-            exit 0
+          status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "${api}")
+          if [[ "$status" == "200" ]]; then exit 0; fi
+          if [[ "$status" == "404" ]]; then
+            created=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" -d '{"build_type":"workflow"}' "${api}")
+            if [[ "$created" == "201" || "$created" == "204" || "$created" == "409" ]]; then sleep 10; exit 0; fi
           fi
-
-          if [ "${status}" = "404" ]; then
-            # 创建站点必须用 POST，且 workflow 构建类型不接受 source 字段
-            create=$(curl -sS -o /tmp/pages-create.json -w '%{http_code}' -X POST \
-              "${auth[@]}" -H "Content-Type: application/json" \
-              -d '{"build_type":"workflow"}' "${api}")
-            echo "POST ${api} -> ${create}"
-            case "${create}" in
-              201|204|409)
-                echo "GitHub Pages 已启用（或已存在），等待生效"
-                sleep 10
-                exit 0
-                ;;
-              *)
-                echo "::error::自动启用 Pages 失败（HTTP ${create}）。请打开仓库 Settings → Pages，把 Source 选为 GitHub Actions，然后重新运行本工作流。"
-                cat /tmp/pages-create.json 2>/dev/null || true
-                exit 1
-                ;;
-            esac
-          fi
-
-          echo "::error::查询 Pages 状态失败（HTTP ${status}），请检查仓库 Pages 设置或工作流权限。"
-          cat /tmp/pages.json 2>/dev/null || true
+          echo "::error::GitHub Pages configuration check failed."
           exit 1
-
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
-
-      - name: Upload artifact
+      - uses: actions/configure-pages@v5
+      - name: Upload subscription only
         uses: actions/upload-pages-artifact@v3
         with:
           path: public
-
-      - name: Deploy to GitHub Pages
-        id: deployment
+      - name: Deploy subscription
         uses: actions/deploy-pages@v4
-
-      - name: Show site URL
-        run: |
-          echo "订阅地址：https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/nodes.txt"
-          echo "仪表盘：  https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"

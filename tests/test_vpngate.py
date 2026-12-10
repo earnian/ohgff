@@ -28,6 +28,7 @@ def make_config(**overrides):
         min_success_ratio=0.0,
         max_residential_per_country=20,
         max_datacenter_per_country=10,
+        subscription_key='a' * 64,
     )
     values.update(overrides)
     return vpngate.Config(**values)
@@ -235,18 +236,18 @@ def sample_data():
     }
 
 
-def test_build_nodes_text_caps_and_formats():
+def test_build_nodes_text_only_residential_and_respects_country_cap():
     cfg = make_config(max_residential_per_country=1, max_datacenter_per_country=1)
     text = vpngate.build_nodes_text(sample_data(), ["a.example.com:443"], cfg)
     lines = text.strip().splitlines()
-    assert len(lines) == 2
-    assert lines[0].startswith("a.example.com:443#日本-住宅-01$sstp://vpn:vpn@a.opengw.net:443")
-    assert lines[1].startswith("a.example.com:443#日本-机房-01$sstp://vpn:vpn@c.opengw.net:443")
+    assert len(lines) == 1
+    assert lines[0].startswith("a.example.com:443#日本-家宽-01$sstp://vpn:vpn@a.opengw.net:443")
+    assert "机房" not in text
 
 
 def test_build_nodes_text_sanitizes_remark_and_dedupes_links():
     data = {"countries": {"XX": {"code": "XX", "name": "Bad#Name$X", "nodes": [
-        {"host": "a.opengw.net", "port": 443, "residential": "unknown", "latency_ms": 5},
+        {"host": "a.opengw.net", "port": 443, "residential": "residential", "latency_ms": 5},
         {"host": "a.opengw.net", "port": 443, "residential": "unknown", "latency_ms": 5},
     ]}}}
     cfg = make_config()

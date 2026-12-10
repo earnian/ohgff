@@ -71,9 +71,14 @@ jobs:
         env:
           DOMAIN: ${{ secrets.DOMAIN }}
           SUBSCRIPTION_KEY: ${{ secrets.SUBSCRIPTION_KEY }}
+          VPNGATE_API: ${{ secrets.VPNGATE_API }}
+          VPNGATE_WEB: ${{ secrets.VPNGATE_WEB }}
+          VPNGATE_MIRROR: ${{ secrets.VPNGATE_MIRROR }}
+          SSTP_API: ${{ secrets.SSTP_API }}
+          OPTIMAL_API: ${{ secrets.OPTIMAL_API }}
         shell: bash
         run: |
-          if [[ -z "$DOMAIN" || -z "$SUBSCRIPTION_KEY" ]]; then
+          if [[ -z "$DOMAIN" || -z "$SUBSCRIPTION_KEY" || -z "$VPNGATE_API" || -z "$VPNGATE_WEB" || -z "$VPNGATE_MIRROR" || -z "$SSTP_API" || -z "$OPTIMAL_API" ]]; then
             echo "::error::Required repository secrets are not configured."
             exit 1
           fi
@@ -85,6 +90,11 @@ jobs:
         env:
           CHECK_WORKER: https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@
           SUBSCRIPTION_KEY: ${{ secrets.SUBSCRIPTION_KEY }}
+          VPNGATE_API: ${{ secrets.VPNGATE_API }}
+          VPNGATE_WEB: ${{ secrets.VPNGATE_WEB }}
+          VPNGATE_MIRROR: ${{ secrets.VPNGATE_MIRROR }}
+          SSTP_API: ${{ secrets.SSTP_API }}
+          OPTIMAL_API: ${{ secrets.OPTIMAL_API }}
           CHECK_CONCURRENCY: '5'
           CHECK_TIMEOUT: '25'
           MAX_CHECK_NODES: '0'
@@ -122,3 +132,27 @@ jobs:
           path: public
       - name: Deploy subscription
         uses: actions/deploy-pages@v4
+
+      - name: Telegram notification
+        if: always()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          JOB_STATUS: ${{ job.status }}
+        shell: bash
+        run: |
+          if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then
+            echo "Notification is not configured; skipped."
+            exit 0
+          fi
+          if [[ "$JOB_STATUS" == "success" ]]; then
+            message="VPN 节点订阅任务已完成，订阅文件已更新。"
+          else
+            message="VPN 节点订阅任务未成功完成，请查看 GitHub Actions 运行状态。"
+          fi
+          curl --silent --show-error --fail --max-time 15 \
+            --output /dev/null \
+            --request POST \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${message}" || echo "Notification delivery failed."

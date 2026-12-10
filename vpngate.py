@@ -270,16 +270,8 @@ def parse_edge_hosts(raw: str) -> list[str]:
 
 
 def derive_nodes_url() -> str:
-    """从 GITHUB_REPOSITORY 推导 nodes.txt 地址；本地运行回退占位。"""
-    explicit = os.environ.get("NODES_URL", "").strip()
-    if explicit:
-        return explicit
-    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
-    if "/" in repo:
-        owner, name = repo.split("/", 1)
-        if owner and name:
-            return f"https://{owner}.github.io/{name}/nodes.txt"
-    return "https://<owner>.github.io/<repo>/nodes.txt"
+    """仅接受显式提供的订阅地址；不再推导或暴露 github.io 根目录订阅地址。"""
+    return os.environ.get("NODES_URL", "").strip()
 
 
 @dataclass(frozen=True)

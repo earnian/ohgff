@@ -241,9 +241,9 @@ def test_build_nodes_text_keeps_all_successful_types_without_country_cap():
     text = vpngate.build_nodes_text(sample_data(), ["a.example.com:443"], cfg)
     lines = text.strip().splitlines()
     assert len(lines) == 3
-    assert any("#日本-家宽-01$sstp://vpn:vpn@a.opengw.net:443" in line for line in lines)
-    assert any("#日本-家宽-02$sstp://vpn:vpn@b.opengw.net:443" in line for line in lines)
-    assert any("#日本-机房-01$sstp://vpn:vpn@c.opengw.net:443" in line for line in lines)
+    assert any("#🇯🇵日本 JP-家宽$sstp://vpn:vpn@a.opengw.net:443" in line for line in lines)
+    assert any("#🇯🇵日本 JP-家宽$sstp://vpn:vpn@b.opengw.net:443" in line for line in lines)
+    assert any("#🇯🇵日本 JP-机房$sstp://vpn:vpn@c.opengw.net:443" in line for line in lines)
 
 
 def test_build_nodes_text_sanitizes_remark_and_dedupes_links():

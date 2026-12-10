@@ -24,6 +24,7 @@ import io
 import os
 import re
 import shutil
+import socket
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -926,6 +927,39 @@ def check_one(
         return result
 
 
+def probe_tcp(node: dict[str, Any], timeout: float = 4.0) -> dict[str, Any]:
+    """从 GitHub Actions Runner 直接探测 SSTP 目标 TCP 端口；仅作诊断，不参与节点筛选。"""
+    host = str(node.get("host") or "").strip()
+    try:
+        port = int(node.get("port") or 0)
+        if not host or not 1 <= port <= 65535:
+            raise ValueError("invalid endpoint")
+        started = time.monotonic()
+        with socket.create_connection((host, port), timeout=timeout):
+            return {
+                "tcp_probe": "reachable",
+                "tcp_probe_ms": round((time.monotonic() - started) * 1000, 1),
+                "tcp_probe_error": None,
+            }
+    except Exception as exc:  # noqa: BLE001 - 诊断失败不影响订阅生成
+        return {
+            "tcp_probe": "failed",
+            "tcp_probe_ms": None,
+            "tcp_probe_error": type(exc).__name__,
+        }
+
+
+def probe_successful_nodes(results: list[dict[str, Any]], concurrency: int = 20) -> None:
+    """给 Worker 检测成功的节点增加 TCP 可达性诊断，不据此删除节点。"""
+    targets = [item for item in results if item.get("success")]
+    if not targets:
+        return
+    with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+        futures = {pool.submit(probe_tcp, item): item for item in targets}
+        for future in as_completed(futures):
+            futures[future].update(future.result())
+
+
 def check_all(
     nodes: list[Node],
     session: requests.Session,
@@ -1071,6 +1105,8 @@ def build_outputs(
         "residential_est": sum(1 for n in available if n.get("residential") == "residential"),
         "datacenter_est": sum(1 for n in available if n.get("residential") == "datacenter"),
         "unknown_est": sum(1 for n in available if n.get("residential") == "unknown"),
+        "tcp_reachable": sum(1 for n in available if n.get("tcp_probe") == "reachable"),
+        "tcp_failed": sum(1 for n in available if n.get("tcp_probe") == "failed"),
     }
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1094,18 +1130,35 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
     )
     for code, group in ordered:
         name = COUNTRY_ZH.get(code) or group.get("name") or code
+        type_order = {"residential": 0, "datacenter": 1, "unknown": 2}
         nodes = sorted(
-            (n for n in group["nodes"] if n.get("residential") == "residential"),
-            key=lambda n: (n.get("latency_ms") is None, n.get("latency_ms") or 0),
+            group["nodes"],
+            key=lambda n: (
+                type_order.get(n.get("residential"), 2),
+                n.get("latency_ms") is None,
+                n.get("latency_ms") or 0,
+            ),
         )
-        for number, node in enumerate(nodes[: cfg.max_residential_per_country], 1):
+        type_counts = {"residential": 0, "datacenter": 0, "unknown": 0}
+        type_labels = {
+            "residential": "家宽",
+            "datacenter": "机房",
+            "unknown": "未知",
+        }
+        for node in nodes:
             link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
             if link in seen_links:
                 continue
             seen_links.add(link)
             entry = edge_hosts[index % len(edge_hosts)]
             index += 1
-            remark = sanitize_remark(f"{name}-家宽-{number:02d}")
+            node_type = node.get("residential")
+            if node_type not in type_labels:
+                node_type = "unknown"
+            type_counts[node_type] += 1
+            remark = sanitize_remark(
+                f"{name}-{type_labels[node_type]}-{type_counts[node_type]:02d}"
+            )
             lines.append(f"{entry}#{remark}$" + link)
     return "\n".join(lines) + ("\n" if lines else "")
 
@@ -1162,7 +1215,10 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
             handle.write(f"- 检测成功：{int(stats.get('success') or 0)}\n")
             handle.write(f"- 检测失败：{int(stats.get('failed') or 0)}\n")
             handle.write(f"- 可用国家/地区：{int(stats.get('countries') or 0)}\n")
-            handle.write(f"- 最终订阅节点：{nodes_count}\n\n")
+            handle.write(f"- 最终订阅节点：{nodes_count}\n")
+            handle.write(f"- TCP 端口可连接：{int(stats.get('tcp_reachable') or 0)}\n")
+            handle.write(f"- TCP 端口不可连接：{int(stats.get('tcp_failed') or 0)}\n\n")
+            handle.write("注：TCP 探测仅作诊断，不会据此剔除节点；端口可连接不等于 SSTP/V2RayN 代理可用。\n\n")
             handle.write("## 国家/地区分布\n\n")
             handle.write("\n".join(country_lines) + "\n")
 
@@ -1183,6 +1239,8 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
             "worker_errors": int(stats.get("worker_errors") or 0),
             "timed_out": int(stats.get("timed_out") or 0),
             "nodes_count": nodes_count,
+            "tcp_reachable": int(stats.get("tcp_reachable") or 0),
+            "tcp_failed": int(stats.get("tcp_failed") or 0),
         }
         with open(output_path, "a", encoding="utf-8") as handle:
             for key, value in values.items():
@@ -1223,6 +1281,7 @@ def main() -> None:
     log("VPN GATE", "节点采集与去重完成")
 
     results, timed_out = check_all(unique_nodes, session, cfg)
+    probe_successful_nodes(results)
 
     success = [r for r in results if r.get("success")]
     failed = [r for r in results if not r.get("success")]
@@ -1257,7 +1316,7 @@ def main() -> None:
     edge_hosts = get_combined_edge_hosts(cfg, session)
     data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts)
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
-    log("RESULT", "住宅节点订阅文件已生成")
+    log("RESULT", "全部检测成功节点已写入订阅（按家宽/机房/未知标注）")
     write_step_summary(data, nodes_count, cfg)
     log("RESULT", "处理完成")
 

@@ -1118,6 +1118,16 @@ def build_outputs(
     }
 
 
+def country_flag(code: str) -> str:
+    """将 ISO 两位国家/地区代码转换为旗帜 Emoji。"""
+    normalized = str(code or "").upper()
+    if normalized == "UK":
+        normalized = "GB"
+    if len(normalized) != 2 or not normalized.isalpha():
+        return "🌐"
+    return "".join(chr(0x1F1E6 + ord(char) - ord("A")) for char in normalized)
+
+
 def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -> str:
     if not edge_hosts:
         raise ConfigError("优选入口池为空，无法生成订阅")
@@ -1130,6 +1140,7 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
     )
     for code, group in ordered:
         name = COUNTRY_ZH.get(code) or group.get("name") or code
+        flag = country_flag(code)
         type_order = {"residential": 0, "datacenter": 1, "unknown": 2}
         nodes = sorted(
             group["nodes"],
@@ -1139,7 +1150,6 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
                 n.get("latency_ms") or 0,
             ),
         )
-        type_counts = {"residential": 0, "datacenter": 0, "unknown": 0}
         type_labels = {
             "residential": "家宽",
             "datacenter": "机房",
@@ -1155,9 +1165,8 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             node_type = node.get("residential")
             if node_type not in type_labels:
                 node_type = "unknown"
-            type_counts[node_type] += 1
             remark = sanitize_remark(
-                f"{name}-{type_labels[node_type]}-{type_counts[node_type]:02d}"
+                f"{flag}{name} {code}-{type_labels[node_type]}"
             )
             lines.append(f"{entry}#{remark}$" + link)
     return "\n".join(lines) + ("\n" if lines else "")

@@ -87,6 +87,7 @@ jobs:
             exit 1
           fi
       - name: Run pipeline
+        id: pipeline
         env:
           CHECK_WORKER: https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@
           SUBSCRIPTION_KEY: ${{ secrets.SUBSCRIPTION_KEY }}
@@ -139,20 +140,78 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GENERATED_AT: ${{ steps.pipeline.outputs.generated_at }}
+          DURATION_S: ${{ steps.pipeline.outputs.duration_s }}
+          RAW_NODES: ${{ steps.pipeline.outputs.raw_nodes }}
+          SSTP_NODES: ${{ steps.pipeline.outputs.sstp_nodes }}
+          CHECKED: ${{ steps.pipeline.outputs.checked }}
+          SUCCESS: ${{ steps.pipeline.outputs.success }}
+          FAILED: ${{ steps.pipeline.outputs.failed }}
+          COUNTRIES: ${{ steps.pipeline.outputs.countries }}
+          RESIDENTIAL: ${{ steps.pipeline.outputs.residential }}
+          DATACENTER: ${{ steps.pipeline.outputs.datacenter }}
+          UNKNOWN: ${{ steps.pipeline.outputs.unknown }}
+          WORKER_ERRORS: ${{ steps.pipeline.outputs.worker_errors }}
+          TIMED_OUT: ${{ steps.pipeline.outputs.timed_out }}
+          NODES_COUNT: ${{ steps.pipeline.outputs.nodes_count }}
+          COUNTRY_SUMMARY: ${{ steps.pipeline.outputs.country_summary }}
         shell: bash
         run: |
           if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then
             echo "Notification is not configured; skipped."
             exit 0
           fi
+
           if [[ "$JOB_STATUS" == "success" ]]; then
-            message="VPN 节点订阅任务已完成，订阅文件已更新。"
+            message=$(cat <<EOF
+          <b>VPN Gate 节点更新完成</b> ✅
+
+          <b>更新时间：</b>${GENERATED_AT:-本次运行未生成}
+          <b>本次耗时：</b>${DURATION_S:-0} 秒
+
+          <b>节点采集与检测</b>
+          • 原始节点：${RAW_NODES:-0} 个
+          • 解析 SSTP 节点：${SSTP_NODES:-0} 个
+          • 实际检测：${CHECKED:-0} 个
+          • 检测成功：${SUCCESS:-0} 个
+          • 检测失败：${FAILED:-0} 个
+          • 可用国家/地区：${COUNTRIES:-0} 个
+
+          <b>可用节点类型</b>
+          • 家宽节点：${RESIDENTIAL:-0} 个
+          • 数据中心节点：${DATACENTER:-0} 个
+          • 类型未识别：${UNKNOWN:-0} 个
+
+          <b>最终订阅节点：${NODES_COUNT:-0} 个</b>
+
+          <b>各国家/地区可用节点分布</b>
+          ${COUNTRY_SUMMARY:-暂无国家/地区统计}
+
+          <b>检测异常</b>
+          • Worker 请求异常：${WORKER_ERRORS:-0} 个
+          • 检测超时：${TIMED_OUT:-0} 个
+
+          <i>订阅文件已成功发布，订阅地址及文件路径不在通知中展示。</i>
+          <a href="${RUN_URL}">查看本次运行详情</a>
+          EOF
+          )
           else
-            message="VPN 节点订阅任务未成功完成，请查看 GitHub Actions 运行状态。"
+            message=$(cat <<EOF
+          <b>VPN Gate 节点更新未成功</b> ❌
+
+          本次任务未能完整完成，订阅文件可能未更新。
+          请查看 GitHub Actions 运行日志定位失败步骤。
+
+          <a href="${RUN_URL}">查看运行日志</a>
+          EOF
+          )
           fi
+
           curl --silent --show-error --fail --max-time 15 \
             --output /dev/null \
             --request POST \
             "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
             --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "parse_mode=HTML" \
             --data-urlencode "text=${message}" || echo "Notification delivery failed."

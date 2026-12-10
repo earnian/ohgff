@@ -1180,7 +1180,7 @@ def write_outputs(
         raise ConfigError("订阅密钥未配置或格式不正确")
     nodes_text = build_nodes_text(data, edge_hosts, cfg)
     if not nodes_text.strip():
-        raise ConfigError("本次没有符合条件的家宽节点，保留上一次订阅")
+        raise ConfigError("本次没有检测成功的节点，保留上一次订阅")
     if os.path.isdir(cfg.public_dir):
         shutil.rmtree(cfg.public_dir)
     os.makedirs(cfg.public_dir, exist_ok=True)

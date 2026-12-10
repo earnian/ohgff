@@ -5,9 +5,9 @@
   1. 从私密配置读取四个数据源，任一来源失败不影响其他来源；
      合并后统一去重
   2. 只保留带 TCP 入口的 SSTP 节点（VPN Gate 的 TCP 端口即 SSTP 端口；
-     网站 A 与官方主站可能直接给 host:port）
+     部分输入可能直接给 host:port）
   3. 去重 → 按 Ping 预排序 →（可选）截断
-  4. 并发调用检测 Worker（网站 A 的 score/kind/alive 字段不参与过滤，
+  4. 并发调用检测 Worker（输入记录中的 score/kind/alive 字段不参与过滤，
      最终可用性由 Worker 复检决定）
   5. 合并静态优选域名与优选 API 端点
   6. 仅生成带随机密钥路径的住宅节点订阅文件
@@ -52,8 +52,8 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 SCHEMA_VERSION = 1
 
 # 数据源地址仅从 GitHub Secrets 注入，不在仓库代码中保存。
-# 官方主站列表页：包含 MS-SSTP 主机名与 TCP 端口
-# 网站 A：直接提供 SSTP 主机名与端口
+# 网页表格解析：提取主机名与 TCP 端口
+# 备用结构化数据解析
 
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
@@ -360,9 +360,9 @@ def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str
     """从私密配置的四个数据源独立采集；日志不记录来源名称或地址。"""
     sources = (
         (cfg.vpngate_api, parse_csv, "text"),
-        (cfg.vpngate_web, parse_vpngate_website, "text"),
+        (cfg.vpngate_web, parse_web_table, "text"),
         (cfg.vpngate_mirror, parse_mirror_json, "json"),
-        (cfg.sstp_api, parse_sstp_api, "json"),
+        (cfg.sstp_api, parse_host_port_payload, "json"),
     )
     merged: list[dict[str, Any]] = []
     active_sources = 0
@@ -533,8 +533,8 @@ class VPNGateHTMLParser(HTMLParser):
             self.current_row = None
 
 
-def parse_vpngate_website(html_text: str) -> list[dict[str, Any]]:
-    """从官方主站 HTML 提取 MS-SSTP 主机名与端口。
+def parse_web_table(html_text: str) -> list[dict[str, Any]]:
+    """从 HTML 表格中提取主机名与 TCP 端口。
 
     匹配格式：
       - "SSTP Hostname : public-vpn-153.opengw.net:995"
@@ -610,7 +610,7 @@ def parse_vpngate_website(html_text: str) -> list[dict[str, Any]]:
 
 
 def _extract_host_port(item: dict[str, Any]) -> tuple[str, int] | None:
-    """从网站 A 的一条记录里解析 (host, port)，失败返回 None。
+    """从一条结构化记录里解析 (host, port)，失败返回 None。
 
     不依赖 score/kind/alive 字段——它们只是元信息，不参与过滤。
     """
@@ -664,8 +664,8 @@ def _extract_host_port(item: dict[str, Any]) -> tuple[str, int] | None:
     return host_part, raw_port
 
 
-def parse_sstp_api(data: Any) -> list[dict[str, Any]]:
-    """解析网站 A 返回的节点数据。
+def parse_host_port_payload(data: Any) -> list[dict[str, Any]]:
+    """解析结构化节点数据。
 
     兼容顶层 list 以及 {"nodes"/"data"/"servers"/"items"/"list"/"result"/"results": [...]}。
     只按 host/port 有效性过滤；score/kind/alive 原样忽略，不做使用条件。
@@ -768,7 +768,7 @@ class Node:
 def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
     """把原始行统一转成 SSTP Node。
 
-    优先使用直接给出的 host:port（网站 A / 官方主站），否则回退到 OpenVPN 配置
+    优先使用直接给出的 host:port，否则回退到配置文本
     中 proto tcp 的 remote 入口。
     """
     nodes: list[Node] = []

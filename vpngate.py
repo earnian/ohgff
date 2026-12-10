@@ -53,15 +53,8 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 SCHEMA_VERSION = 1
 
 # VPN Gate 没有 HTTPS 接口，官方 API 只提供 HTTP。
-DEFAULT_VPNGATE_API = "http://www.vpngate.net/api/iphone/"
 # 官方主站列表页：包含 MS-SSTP 主机名与 TCP 端口
-DEFAULT_VPNGATE_WEB = "https://www.vpngate.net/"
-DEFAULT_VPNGATE_MIRROR = (
-    "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json"
-)
 # 网站 A：直接提供 SSTP 主机名与端口
-DEFAULT_SSTP_API = "https://sstp.5671234.xyz/api/latest"
-DEFAULT_OPTIMAL_API = "https://cf.090227.xyz/ct?ips=6&port=443"
 
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
@@ -292,8 +285,8 @@ class Config:
     max_residential_per_country: int
     max_datacenter_per_country: int
     # 新增来源：放在末尾并给默认值，兼容旧测试/旧调用方不传这两个字段
-    vpngate_web: str = DEFAULT_VPNGATE_WEB
-    sstp_api: str = DEFAULT_SSTP_API
+    vpngate_web: str = ""
+    sstp_api: str = ""
     subscription_key: str = ""
 
     @classmethod
@@ -313,8 +306,8 @@ class Config:
             edge_hosts = [h for h in (normalize_endpoint(x) for x in DEFAULT_EDGE_HOSTS) if h]
 
         return cls(
-            vpngate_api=os.environ.get("VPNGATE_API", DEFAULT_VPNGATE_API),
-            vpngate_mirror=os.environ.get("VPNGATE_MIRROR", DEFAULT_VPNGATE_MIRROR),
+            vpngate_api=os.environ.get("VPNGATE_API", "").strip(),
+            vpngate_mirror=os.environ.get("VPNGATE_MIRROR", "").strip(),
             worker_base=worker_base,
             # 默认并发 5（正式运行仍由 CHECK_CONCURRENCY 覆盖）
             concurrency=_env_int("CHECK_CONCURRENCY", 5, minimum=1),
@@ -325,13 +318,13 @@ class Config:
             public_dir=os.environ.get("PUBLIC_DIR", os.path.join(REPO_DIR, "public")),
             template_html=os.path.join(REPO_DIR, "web", "index.html"),
             edge_hosts=tuple(edge_hosts),
-            optimal_api=os.environ.get("OPTIMAL_API", DEFAULT_OPTIMAL_API),
+            optimal_api=os.environ.get("OPTIMAL_API", "").strip(),
             nodes_url=derive_nodes_url(),
             min_success_ratio=_env_float("MIN_SUCCESS_RATIO", 0.0, minimum=0.0),
             max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 20),
             max_datacenter_per_country=_env_int("MAX_DATACENTER_PER_COUNTRY", 10),
-            vpngate_web=os.environ.get("VPNGATE_WEB", DEFAULT_VPNGATE_WEB),
-            sstp_api=os.environ.get("SSTP_API", DEFAULT_SSTP_API),
+            vpngate_web=os.environ.get("VPNGATE_WEB", "").strip(),
+            sstp_api=os.environ.get("SSTP_API", "").strip(),
             subscription_key=os.environ.get("SUBSCRIPTION_KEY", "").strip(),
         )
 
@@ -365,91 +358,33 @@ def make_session(pool_size: int = 32, retries: int = 2) -> requests.Session:
 # 数据抓取与解析
 # ---------------------------------------------------------------------------
 def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str, Any]], str]:
-    """四个来源独立尝试；任一来源失败不影响其他来源。合并后统一去重。
-
-    URL 为空字符串视为「该源被显式禁用」直接跳过，便于测试隔离；
-    正式运行时四个来源都要保持非空，才能拿到完整节点池。
-    """
-    gathered: list[tuple[str, list[dict[str, Any]]]] = []
-
-    # 1) 官方 API（CSV）
-    if cfg.vpngate_api:
-        try:
-            log("VPN GATE", "正在获取官方 API 数据")
-            resp = session.get(cfg.vpngate_api, timeout=cfg.http_timeout)
-            resp.raise_for_status()
-            rows = parse_csv(resp.text)
-            if rows:
-                log("VPN GATE", f"官方 API 获取到 {len(rows)} 个原始节点")
-                gathered.append(("vpngate.net/api/iphone", rows))
-            else:
-                log("VPN GATE", "官方 API 返回 0 行数据")
-        except Exception:  # noqa: BLE001
-            log("VPN GATE", "官方 API 获取失败")
-    else:
-        log("VPN GATE", "官方 API 已禁用（URL 为空），跳过")
-
-    # 2) 官方主站 HTML（MS-SSTP 列含 hostname 与 TCP 端口）
-    if cfg.vpngate_web:
-        try:
-            log("VPN GATE", "正在获取官方主站数据")
-            resp = session.get(cfg.vpngate_web, timeout=cfg.http_timeout)
-            resp.raise_for_status()
-            rows = parse_vpngate_website(resp.text)
-            if rows:
-                log("VPN GATE", f"官方主站获取到 {len(rows)} 个 SSTP 候选")
-                gathered.append(("vpngate.net/website", rows))
-            else:
-                log("VPN GATE", "官方主站未解析出 SSTP 候选")
-        except Exception:  # noqa: BLE001
-            log("VPN GATE", "官方主站获取失败")
-    else:
-        log("VPN GATE", "官方主站已禁用（URL 为空），跳过")
-
-    # 3) GitHub 镜像（JSON）
-    if cfg.vpngate_mirror:
-        try:
-            log("VPN GATE", "正在获取镜像数据")
-            resp = session.get(cfg.vpngate_mirror, timeout=cfg.http_timeout)
-            resp.raise_for_status()
-            rows = parse_mirror_json(resp.json())
-            if rows:
-                log("VPN GATE", f"镜像获取到 {len(rows)} 个原始节点")
-                gathered.append(("github-mirror", rows))
-            else:
-                log("VPN GATE", "镜像返回 0 行数据")
-        except Exception:  # noqa: BLE001
-            log("VPN GATE", "镜像获取失败")
-    else:
-        log("VPN GATE", "镜像已禁用（URL 为空），跳过")
-
-    # 4) 网站 A（直接提供 host:port）
-    if cfg.sstp_api:
-        try:
-            log("VPN GATE", "正在获取备用节点数据")
-            resp = session.get(cfg.sstp_api, timeout=cfg.http_timeout)
-            resp.raise_for_status()
-            rows = parse_sstp_api(resp.json())
-            if rows:
-                log("VPN GATE", f"网站 A 获取到 {len(rows)} 个 SSTP 候选")
-                gathered.append(("sstp.5671234.xyz", rows))
-            else:
-                log("VPN GATE", "网站 A 未解析出 SSTP 候选")
-        except Exception:  # noqa: BLE001
-            log("VPN GATE", "备用节点源获取失败")
-    else:
-        log("VPN GATE", "网站 A 已禁用（URL 为空），跳过")
-
-    if not gathered:
-        die("VPN GATE", "四个数据源均获取失败，无可用数据")
-
+    """从私密配置的四个数据源独立采集；日志不记录来源名称或地址。"""
+    sources = (
+        (cfg.vpngate_api, parse_csv, "text"),
+        (cfg.vpngate_web, parse_vpngate_website, "text"),
+        (cfg.vpngate_mirror, parse_mirror_json, "json"),
+        (cfg.sstp_api, parse_sstp_api, "json"),
+    )
     merged: list[dict[str, Any]] = []
-    for _name, rows in gathered:
-        merged.extend(rows)
+    active_sources = 0
+    for url, parser, response_type in sources:
+        if not url:
+            continue
+        active_sources += 1
+        try:
+            response = session.get(url, timeout=cfg.http_timeout)
+            response.raise_for_status()
+            payload = response.json() if response_type == "json" else response.text
+            rows = parser(payload)
+            merged.extend(rows)
+        except Exception:  # noqa: BLE001 - 单个来源失败不暴露地址或异常细节
+            continue
 
-    source_names = "+".join(name for name, _ in gathered)
-    log("VPN GATE", f"数据源: {source_names}, 合并后共 {len(merged)} 个原始节点")
-    return merged, source_names
+    if not merged:
+        die("VPN GATE", "数据采集失败，未获取到可用节点")
+
+    log("VPN GATE", f"{active_sources} 个数据源采集完成，合并后共 {len(merged)} 个原始节点")
+    return merged, f"{active_sources}个数据源"
 
 
 def parse_csv(text: str) -> list[dict[str, Any]]:

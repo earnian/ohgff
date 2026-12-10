@@ -1218,7 +1218,7 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
     if summary_path:
         with open(summary_path, "w", encoding="utf-8") as handle:
-            handle.write("更新成功。订阅文件已发布。\\n")
+            handle.write("更新成功。订阅文件已发布。\n")
 
 
 # ---------------------------------------------------------------------------

@@ -2,8 +2,7 @@
 """VPN Gate SSTP 节点检测流水线（模板仓库）。
 
 流程:
-  1. 独立抓取四个原始来源（官方 API / 官方主站 / GitHub 镜像 / 网站A），
-     任一来源失败不影响其他来源；URL 为空视为该源被禁用并跳过；
+  1. 从私密配置读取四个数据源，任一来源失败不影响其他来源；
      合并后统一去重
   2. 只保留带 TCP 入口的 SSTP 节点（VPN Gate 的 TCP 端口即 SSTP 端口；
      网站 A 与官方主站可能直接给 host:port）
@@ -52,7 +51,7 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SCHEMA_VERSION = 1
 
-# VPN Gate 没有 HTTPS 接口，官方 API 只提供 HTTP。
+# 数据源地址仅从 GitHub Secrets 注入，不在仓库代码中保存。
 # 官方主站列表页：包含 MS-SSTP 主机名与 TCP 端口
 # 网站 A：直接提供 SSTP 主机名与端口
 
@@ -770,7 +769,7 @@ def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
     """把原始行统一转成 SSTP Node。
 
     优先使用直接给出的 host:port（网站 A / 官方主站），否则回退到 OpenVPN 配置
-    中 proto tcp 的 remote 入口（官方 API / GitHub 镜像）。
+    中 proto tcp 的 remote 入口。
     """
     nodes: list[Node] = []
     for row in rows:
@@ -1019,10 +1018,7 @@ def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]
             combined.append(endpoint)
     if not combined:  # 双保险：静态池在 Config 里已兜底，这里再兜一次
         combined = [h for h in (normalize_endpoint(x) for x in DEFAULT_EDGE_HOSTS) if h]
-    log(
-        "EDGE POOL",
-        f"入口地址池: 静态/配置 {len(cfg.edge_hosts)} 个, API {len(api_endpoints)} 个, 合并 {len(combined)} 个",
-    )
+    log("EDGE POOL", f"入口池加载完成，共 {len(combined)} 个端点")
     return combined
 
 
@@ -1038,7 +1034,6 @@ def build_outputs(
     results: list[dict[str, Any]],
     raw_count: int,
     sstp_count: int,
-    source: str,
     worker_host: str,
     duration_s: float,
     timed_out: int,
@@ -1080,7 +1075,6 @@ def build_outputs(
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "source": source,
         "worker_host": worker_host,
         "duration_s": round(duration_s, 1),
         "stats": stats,
@@ -1162,7 +1156,7 @@ def main() -> None:
     session = make_session(pool_size=cfg.concurrency)
     log("CONFIG", "检测参数已加载")
 
-    rows, source = fetch_vpngate(cfg, session)
+    rows, source_summary = fetch_vpngate(cfg, session)
     raw_count = len(rows)
     if raw_count == 0:
         die("VPN GATE", "VPN Gate 返回 0 个原始节点，拒绝生成空结果")
@@ -1205,7 +1199,6 @@ def main() -> None:
         results=results,
         raw_count=raw_count,
         sstp_count=sstp_count,
-        source=source,
         worker_host=worker_host,
         duration_s=time.time() - started,
         timed_out=timed_out,

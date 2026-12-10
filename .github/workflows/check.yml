@@ -89,7 +89,7 @@ jobs:
       - name: Run pipeline
         id: pipeline
         env:
-          CHECK_WORKER: https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@
+          DOMAIN: ${{ secrets.DOMAIN }}
           SUBSCRIPTION_KEY: ${{ secrets.SUBSCRIPTION_KEY }}
           VPNGATE_API: ${{ secrets.VPNGATE_API }}
           VPNGATE_WEB: ${{ secrets.VPNGATE_WEB }}

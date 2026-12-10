@@ -1154,17 +1154,17 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
     if summary_path:
         with open(summary_path, "w", encoding="utf-8") as handle:
-            handle.write("# VPN Gate 节点更新结果\\n\\n")
-            handle.write(f"- 更新时间：{generated_at}\\n")
-            handle.write(f"- 原始节点：{int(stats.get('raw_nodes') or 0)}\\n")
-            handle.write(f"- SSTP 节点：{int(stats.get('sstp_nodes') or 0)}\\n")
-            handle.write(f"- 实际检测：{int(stats.get('checked') or 0)}\\n")
-            handle.write(f"- 检测成功：{int(stats.get('success') or 0)}\\n")
-            handle.write(f"- 检测失败：{int(stats.get('failed') or 0)}\\n")
-            handle.write(f"- 可用国家/地区：{int(stats.get('countries') or 0)}\\n")
-            handle.write(f"- 最终订阅节点：{nodes_count}\\n\\n")
-            handle.write("## 国家/地区分布\\n\\n")
-            handle.write("\\n".join(country_lines) + "\\n")
+            handle.write("# VPN Gate 节点更新结果\n\n")
+            handle.write(f"- 更新时间：{generated_at}\n")
+            handle.write(f"- 原始节点：{int(stats.get('raw_nodes') or 0)}\n")
+            handle.write(f"- SSTP 节点：{int(stats.get('sstp_nodes') or 0)}\n")
+            handle.write(f"- 实际检测：{int(stats.get('checked') or 0)}\n")
+            handle.write(f"- 检测成功：{int(stats.get('success') or 0)}\n")
+            handle.write(f"- 检测失败：{int(stats.get('failed') or 0)}\n")
+            handle.write(f"- 可用国家/地区：{int(stats.get('countries') or 0)}\n")
+            handle.write(f"- 最终订阅节点：{nodes_count}\n\n")
+            handle.write("## 国家/地区分布\n\n")
+            handle.write("\n".join(country_lines) + "\n")
 
     output_path = os.environ.get("GITHUB_OUTPUT", "").strip()
     if output_path:
@@ -1186,11 +1186,11 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
         }
         with open(output_path, "a", encoding="utf-8") as handle:
             for key, value in values.items():
-                handle.write(f"{key}={value}\\n")
+                handle.write(f"{key}={value}\n")
             delimiter = "COUNTRY_SUMMARY_EOF"
-            handle.write(f"country_summary<<{delimiter}\\n")
-            handle.write("\\n".join(country_lines) + "\\n")
-            handle.write(f"{delimiter}\\n")
+            handle.write(f"country_summary<<{delimiter}\n")
+            handle.write("\n".join(country_lines) + "\n")
+            handle.write(f"{delimiter}\n")
 
 
 # ---------------------------------------------------------------------------

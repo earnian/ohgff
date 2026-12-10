@@ -11,7 +11,7 @@
   4. 并发调用检测 Worker（网站 A 的 score/kind/alive 字段不参与过滤，
      最终可用性由 Worker 复检决定）
   5. 合并静态优选域名与优选 API 端点
-  6. 生成 public/data.json + public/index.html + public/nodes.txt
+  6. 仅生成带随机密钥路径的住宅节点订阅文件
 
 配置全部来自环境变量。模板仓库约定：用户只需在仓库里配置 Secret `DOMAIN`，
 工作流会拼出检测地址；本地运行时可以直接设置 CHECK_WORKER。
@@ -25,6 +25,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -198,7 +199,7 @@ def normalize_worker_base(raw: str) -> str:
         value = "https://" + value
     parts = urlsplit(value)
     if not parts.netloc:
-        raise ConfigError(f"无法解析检测 Worker 地址：{value!r}")
+        raise ConfigError("检测 Worker 地址格式无效")
 
     path = parts.path.rstrip("/")
     if not path.endswith("/check"):
@@ -302,6 +303,7 @@ class Config:
     # 新增来源：放在末尾并给默认值，兼容旧测试/旧调用方不传这两个字段
     vpngate_web: str = DEFAULT_VPNGATE_WEB
     sstp_api: str = DEFAULT_SSTP_API
+    subscription_key: str = ""
 
     @classmethod
     def load(cls) -> "Config":
@@ -339,6 +341,7 @@ class Config:
             max_datacenter_per_country=_env_int("MAX_DATACENTER_PER_COUNTRY", 10),
             vpngate_web=os.environ.get("VPNGATE_WEB", DEFAULT_VPNGATE_WEB),
             sstp_api=os.environ.get("SSTP_API", DEFAULT_SSTP_API),
+            subscription_key=os.environ.get("SUBSCRIPTION_KEY", "").strip(),
         )
 
 
@@ -381,7 +384,7 @@ def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str
     # 1) 官方 API（CSV）
     if cfg.vpngate_api:
         try:
-            log("VPN GATE", f"尝试 官方 API: {cfg.vpngate_api}")
+            log("VPN GATE", "正在获取官方 API 数据")
             resp = session.get(cfg.vpngate_api, timeout=cfg.http_timeout)
             resp.raise_for_status()
             rows = parse_csv(resp.text)
@@ -391,14 +394,14 @@ def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str
             else:
                 log("VPN GATE", "官方 API 返回 0 行数据")
         except Exception as exc:  # noqa: BLE001
-            log("VPN GATE", f"官方 API 获取失败: {exc}")
+            log("VPN GATE", "官方 API 获取失败")
     else:
         log("VPN GATE", "官方 API 已禁用（URL 为空），跳过")
 
     # 2) 官方主站 HTML（MS-SSTP 列含 hostname 与 TCP 端口）
     if cfg.vpngate_web:
         try:
-            log("VPN GATE", f"尝试 官方主站: {cfg.vpngate_web}")
+            log("VPN GATE", "正在获取官方主站数据")
             resp = session.get(cfg.vpngate_web, timeout=cfg.http_timeout)
             resp.raise_for_status()
             rows = parse_vpngate_website(resp.text)
@@ -408,14 +411,14 @@ def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str
             else:
                 log("VPN GATE", "官方主站未解析出 SSTP 候选")
         except Exception as exc:  # noqa: BLE001
-            log("VPN GATE", f"官方主站获取失败: {exc}")
+            log("VPN GATE", "官方主站获取失败")
     else:
         log("VPN GATE", "官方主站已禁用（URL 为空），跳过")
 
     # 3) GitHub 镜像（JSON）
     if cfg.vpngate_mirror:
         try:
-            log("VPN GATE", f"尝试 镜像: {cfg.vpngate_mirror}")
+            log("VPN GATE", "正在获取镜像数据")
             resp = session.get(cfg.vpngate_mirror, timeout=cfg.http_timeout)
             resp.raise_for_status()
             rows = parse_mirror_json(resp.json())
@@ -425,14 +428,14 @@ def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str
             else:
                 log("VPN GATE", "镜像返回 0 行数据")
         except Exception as exc:  # noqa: BLE001
-            log("VPN GATE", f"镜像获取失败: {exc}")
+            log("VPN GATE", "镜像获取失败")
     else:
         log("VPN GATE", "镜像已禁用（URL 为空），跳过")
 
     # 4) 网站 A（直接提供 host:port）
     if cfg.sstp_api:
         try:
-            log("VPN GATE", f"尝试 网站 A: {cfg.sstp_api}")
+            log("VPN GATE", "正在获取备用节点数据")
             resp = session.get(cfg.sstp_api, timeout=cfg.http_timeout)
             resp.raise_for_status()
             rows = parse_sstp_api(resp.json())
@@ -442,7 +445,7 @@ def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str
             else:
                 log("VPN GATE", "网站 A 未解析出 SSTP 候选")
         except Exception as exc:  # noqa: BLE001
-            log("VPN GATE", f"网站 A 获取失败: {exc}")
+            log("VPN GATE", "备用节点源获取失败")
     else:
         log("VPN GATE", "网站 A 已禁用（URL 为空），跳过")
 
@@ -993,7 +996,7 @@ def check_one(
             result["residential"] = "unknown"
         return result
     except Exception as exc:  # noqa: BLE001 - 单节点失败不影响整体
-        result["error"] = f"{type(exc).__name__}: {exc}"
+        result["error"] = type(exc).__name__
         result["worker_error"] = True
         return result
 
@@ -1062,7 +1065,7 @@ def fetch_optimal_endpoints(cfg: Config, session: requests.Session) -> list[str]
     seen: set[str] = set()
     for url in (u.strip() for u in raw.split(",") if u.strip()):
         try:
-            log("OPTIMAL API", f"请求优选 API: {url}")
+            log("OPTIMAL API", "正在获取优选入口")
             response = session.get(url, timeout=min(cfg.http_timeout, 15))
             if response.status_code != 200:
                 log("OPTIMAL API", f"API 返回状态码异常: {response.status_code}")
@@ -1076,7 +1079,7 @@ def fetch_optimal_endpoints(cfg: Config, session: requests.Session) -> list[str]
                     count += 1
             log("OPTIMAL API", f"成功从 API 获取到 {count} 个优选端点")
         except Exception as exc:  # noqa: BLE001
-            log("OPTIMAL API", f"拉取优选 API 失败 ({url}): {exc}")
+            log("OPTIMAL API", "优选入口获取失败")
     return endpoints
 
 
@@ -1161,7 +1164,7 @@ def build_outputs(
 
 def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -> str:
     if not edge_hosts:
-        raise ConfigError("优选入口池为空，无法生成 nodes.txt")
+        raise ConfigError("优选入口池为空，无法生成订阅")
     lines: list[str] = []
     seen_links: set[str] = set()
     index = 0
@@ -1172,24 +1175,18 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
     for code, group in ordered:
         name = COUNTRY_ZH.get(code) or group.get("name") or code
         nodes = sorted(
-            group["nodes"],
-            key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0),
+            (n for n in group["nodes"] if n.get("residential") == "residential"),
+            key=lambda n: (n.get("latency_ms") is None, n.get("latency_ms") or 0),
         )
-        residential = [n for n in nodes if n.get("residential") == "residential"]
-        others = [n for n in nodes if n.get("residential") != "residential"]
-        chosen = residential[: cfg.max_residential_per_country] + others[: cfg.max_datacenter_per_country]
-        counters = {"residential": 0, "datacenter": 0, "unknown": 0}
-        for node in chosen:
+        for number, node in enumerate(nodes[: cfg.max_residential_per_country], 1):
             link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
             if link in seen_links:
                 continue
             seen_links.add(link)
-            kind_key = node.get("residential") if node.get("residential") in counters else "unknown"
-            counters[kind_key] += 1
-            kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
             entry = edge_hosts[index % len(edge_hosts)]
             index += 1
-            lines.append(f"{entry}#{sanitize_remark(f'{name}-{kind}-{counters[kind_key]:02d}')}${link}")
+            remark = sanitize_remark(f"{name}-家宽-{number:02d}")
+            lines.append(f"{entry}#{remark}$" + link)
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -1205,56 +1202,23 @@ def atomic_write_text(path: str, text: str) -> None:
 def write_outputs(
     data: dict[str, Any], cfg: Config, edge_hosts: list[str]
 ) -> tuple[str, str, str, str]:
+    key = cfg.subscription_key
+    if not re.fullmatch(r"[a-f0-9]{64}", key):
+        raise ConfigError("订阅密钥未配置或格式不正确")
+    if os.path.isdir(cfg.public_dir):
+        shutil.rmtree(cfg.public_dir)
     os.makedirs(cfg.public_dir, exist_ok=True)
-    data_path = os.path.join(cfg.public_dir, "data.json")
-    html_path = os.path.join(cfg.public_dir, "index.html")
-    nodes_path = os.path.join(cfg.public_dir, "nodes.txt")
-
-    atomic_write_text(data_path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
-
-    if os.path.exists(cfg.template_html):
-        with open(cfg.template_html, "r", encoding="utf-8") as handle:
-            html = handle.read()
-    else:
-        html = (
-            "<!doctype html><html><head><meta charset='utf-8'><title>VPN Gate SSTP</title></head>"
-            "<body><h1>VPN Gate SSTP 节点</h1><pre id='out'>加载中…</pre></body>"
-            "<script>fetch('data.json').then(r=>r.json())"
-            ".then(d=>out.textContent=JSON.stringify(d.stats,null,2))"
-            ".catch(e=>out.textContent='加载失败: '+e)</script></html>"
-        )
-    atomic_write_text(html_path, html)
     nodes_text = build_nodes_text(data, edge_hosts, cfg)
+    nodes_path = os.path.join(cfg.public_dir, key, "nodes.txt")
     atomic_write_text(nodes_path, nodes_text)
-    return data_path, html_path, nodes_path, nodes_text
+    return "", "", nodes_path, nodes_text
 
 
 def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> None:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
-    if not summary_path:
-        return
-    stats = data["stats"]
-    rows = [
-        "| 指标 | 数值 |\n| :--- | ---: |\n",
-        f"| 原始节点 | {stats['raw_nodes']} |\n",
-        f"| SSTP 候选 | {stats['sstp_nodes']} |\n",
-        f"| 已检测 | {stats['checked']} |\n",
-        f"| 可用 | {stats['success']} |\n",
-        f"| 失败 | {stats['failed']}（Worker 异常 {stats['worker_errors']}）|\n",
-        f"| 国家/地区 | {stats['countries']} |\n",
-        f"| 住宅 / 机房 / 未知 | {stats['residential_est']} / {stats['datacenter_est']} / {stats['unknown_est']} |\n",
-        f"| 发布节点行数 | {nodes_count} |\n",
-        f"| 用时 | {data['duration_s']}s |\n",
-        f"| 数据源 | {data['source']} |\n",
-    ]
-    top = sorted(data["countries"].values(), key=lambda g: -g["count"])[:5]
-    if top:
-        rows.append("\n**节点最多的 5 个国家/地区**\n\n| 国家/地区 | 数量 | 住宅 |\n| :--- | ---: | ---: |\n")
-        for group in top:
-            rows.append(f"| {group['name']}（{group['code']}）| {group['count']} | {group['residential']} |\n")
-    rows.append(f"\n订阅地址：`{cfg.nodes_url}`\n")
-    with open(summary_path, "a", encoding="utf-8") as handle:
-        handle.write("".join(rows))
+    if summary_path:
+        with open(summary_path, "w", encoding="utf-8") as handle:
+            handle.write("更新成功。订阅文件已发布。\\n")
 
 
 # ---------------------------------------------------------------------------
@@ -1268,8 +1232,7 @@ def main() -> None:
         die("配置", str(exc))
 
     session = make_session(pool_size=cfg.concurrency)
-    log("CONFIG", f"检测地址: {cfg.worker_base.rsplit('?', 1)[0]}?sstp=***")
-    log("CONFIG", f"并发 {cfg.concurrency}, 单节点超时 {cfg.check_timeout}s, 整体截止 {cfg.deadline_s}s")
+    log("CONFIG", "检测参数已加载")
 
     rows, source = fetch_vpngate(cfg, session)
     raw_count = len(rows)
@@ -1285,8 +1248,7 @@ def main() -> None:
     if cfg.max_check_nodes > 0:
         unique_nodes = unique_nodes[: cfg.max_check_nodes]
 
-    log("VPN GATE", f"原始节点 {raw_count}, SSTP {sstp_count}, 去重后 {len(unique_nodes)}")
-    log("CLOUDFLARE WORKER", f"提交检测: {len(unique_nodes)}")
+    log("VPN GATE", "节点采集与去重完成")
 
     check_started = time.time()
     results, timed_out = check_all(unique_nodes, session, cfg)
@@ -1296,7 +1258,7 @@ def main() -> None:
     failed = [r for r in results if not r.get("success")]
     worker_errors = [r for r in failed if r.get("worker_error")]
 
-    log("CLOUDFLARE WORKER", f"成功 {len(success)}, 失败 {len(failed)}（Worker 异常 {len(worker_errors)}）, 用时 {elapsed:.1f}s")
+    log("CLOUDFLARE WORKER", "节点检测完成")
 
     if unique_nodes and not success and len(worker_errors) == len(unique_nodes):
         die("CLOUDFLARE WORKER", "检测 Worker 全部请求异常，本次不发布（保留上一次产物）")
@@ -1312,7 +1274,7 @@ def main() -> None:
             "本次不发布（保留上一次产物）；确认无误可调低 MIN_SUCCESS_RATIO",
         )
 
-    worker_host = urlsplit(cfg.worker_base).netloc or "unknown"
+    worker_host = ""
     data = build_outputs(
         results=results,
         raw_count=raw_count,
@@ -1326,13 +1288,9 @@ def main() -> None:
     edge_hosts = get_combined_edge_hosts(cfg, session)
     data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts)
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
-    log("RESULT", f"可用节点 {data['stats']['success']}, 国家/地区 {data['stats']['countries']}, nodes.txt {nodes_count} 行")
-    log("WEBSITE", f"生成 {os.path.relpath(data_path, REPO_DIR)}")
-    log("WEBSITE", f"生成 {os.path.relpath(html_path, REPO_DIR)}")
-    log("WEBSITE", f"生成 {os.path.relpath(nodes_path, REPO_DIR)}")
-    log("USAGE", f"把 {cfg.nodes_url} 填入 edgetunnel 后台「自定义优选 IP」")
+    log("RESULT", "住宅节点订阅文件已生成")
     write_step_summary(data, nodes_count, cfg)
-    log("WEBSITE", "完成（GitHub Pages 部署由 workflow 执行）")
+    log("RESULT", "处理完成")
 
 
 if __name__ == "__main__":
@@ -1343,4 +1301,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         die("INTERRUPT", "已被中断")
     except Exception as exc:  # noqa: BLE001
-        die("FATAL", f"程序异常: {type(exc).__name__}: {exc}")
+        die("FATAL", "程序执行失败，请检查受控错误信息。")

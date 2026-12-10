@@ -986,7 +986,7 @@ def check_one(
         elif success:
             result["residential"] = "unknown"
         return result
-    except Exception:  # noqa: BLE001 - 单节点失败不影响整体
+    except Exception as exc:  # noqa: BLE001 - 单节点失败不影响整体
         result["error"] = type(exc).__name__
         result["worker_error"] = True
         return result

@@ -1276,9 +1276,11 @@ def probe_edge_hosts(endpoints: list[str], timeout: float) -> list[str]:
     i = j = 0
     while i < len(alive_443) or j < len(alive_other):
         if i < len(alive_443):
-            ordered.append(alive_443[i][1]); i += 1
+            ordered.append(alive_443[i][1])
+            i += 1
         if j < len(alive_other):
-            ordered.append(alive_other[j][1]); j += 1
+            ordered.append(alive_other[j][1])
+            j += 1
     log("EDGE POOL", f"Cloudflare 入口探活：候选 {len(endpoints)}，可用 {len(ordered)}")
     return ordered
 

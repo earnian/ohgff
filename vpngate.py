@@ -1205,17 +1205,24 @@ def fetch_optimal_endpoints(cfg: Config, session: requests.Session) -> list[str]
     return endpoints
 
 
+def _build_edge_probe_request(request_host: str) -> bytes:
+    """Build a standards-compliant HTTP/1.1 request for Cloudflare trace."""
+    return (
+        "GET /cdn-cgi/trace HTTP/1.1\r\n"
+        f"Host: {request_host}\r\n"
+        "User-Agent: Mozilla/5.0\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    ).encode("ascii", errors="ignore")
+
+
 def probe_one_edge(endpoint: str, timeout: float) -> tuple[str, int, bool, int | None]:
     """探测入口 TCP/TLS 与 Cloudflare trace；不调用 Worker，不消耗检测额度。"""
     host, port = split_host_port(endpoint, 443)
     is_ip = _is_ip_literal(host)
     sni = None if is_ip else host
     request_host = "cloudflare.com" if is_ip else host
-    request = (
-        "GET /cdn-cgi/trace HTTP/1.1\\r\\n"
-        f"Host: {request_host}\\r\\n"
-        "User-Agent: Mozilla/5.0\\r\\nConnection: close\\r\\n\\r\\n"
-    ).encode("ascii", errors="ignore")
+    request = _build_edge_probe_request(request_host)
     started = time.monotonic()
     try:
         with socket.create_connection((host, port), timeout=timeout) as sock:

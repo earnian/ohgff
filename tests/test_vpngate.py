@@ -341,3 +341,11 @@ def test_atomic_write_text(tmp_path):
     vpngate.atomic_write_text(str(target), "line1\nline2\n")
     assert target.read_text(encoding="utf-8") == "line1\nline2\n"
     assert list(target.parent.glob("*.tmp-*")) == []
+
+def test_build_edge_probe_request_uses_real_http_crlf():
+    request = vpngate._build_edge_probe_request("cloudflare.com")
+    assert request.startswith(b"GET /cdn-cgi/trace HTTP/1.1\r\n")
+    assert b"Host: cloudflare.com\r\n" in request
+    assert request.endswith(b"\r\n\r\n")
+    assert b"\\r\\n" not in request
+

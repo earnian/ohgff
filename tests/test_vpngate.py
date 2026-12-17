@@ -201,6 +201,47 @@ def test_dedupe_and_prioritize():
     assert [n.host for n in ordered] == ["c.opengw.net", "b.opengw.net", "a.opengw.net"]
 
 
+def test_dedupe_uses_ip_and_port_as_secondary_key():
+    nodes = [
+        Node("alias-a.opengw.net", 443, "203.0.113.8", "Japan", "JP"),
+        Node("alias-b.opengw.net", 443, "203.0.113.8", "Japan", "JP"),
+        Node("alias-b.opengw.net", 8443, "203.0.113.8", "Japan", "JP"),
+    ]
+    assert [(n.host, n.port) for n in vpngate.dedupe_nodes(nodes)] == [
+        ("alias-a.opengw.net", 443),
+        ("alias-b.opengw.net", 8443),
+    ]
+
+
+def test_check_one_retries_transient_failure(monkeypatch):
+    node = Node("vpn.example.net", 443, "203.0.113.8", "Japan", "JP")
+    attempts = {"count": 0}
+
+    def fake_check_once(*args):
+        attempts["count"] += 1
+        return {
+            "success": attempts["count"] == 2,
+            "error": None if attempts["count"] == 2 else "Timeout",
+            "worker_error": attempts["count"] != 2,
+            "rate_limited": False,
+        }
+
+    monkeypatch.setattr(vpngate, "_check_once", fake_check_once)
+    result = vpngate.check_one(node, None, "https://worker.example/check?", 1, retries=1, retry_delay=0)
+    assert result["success"] is True
+    assert result["attempts"] == 2
+
+
+def test_build_nodes_text_adds_backup_entries_for_residential():
+    cfg = make_config(edge_per_node=2, fast_latency_ms=0)
+    edges = ["edge-a.example.com:443", "edge-b.example.com:8443"]
+    text = vpngate.build_nodes_text(sample_data(), edges, cfg)
+    residential = [line for line in text.splitlines() if "sstp://vpn:vpn@a.opengw.net:443" in line]
+    assert len(residential) == 2
+    assert "edge-a.example.com:443" in residential[0]
+    assert "edge-b.example.com:8443" in residential[1]
+
+
 def test_classify_prefers_worker_flag():
     assert vpngate.classify_network("GOOGLE LLC", False) == "residential"
     assert vpngate.classify_network("NTT EAST", True) == "datacenter"

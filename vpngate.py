@@ -1331,14 +1331,37 @@ def build_outputs(
     available = [r for r in results if r.get("success")]
     countries: dict[str, dict[str, Any]] = {}
     for node in available:
-        code = (node.get("country_code") or "").upper() or "??"
-        name = node.get("country") or COUNTRY_ZH.get(code) or code
+        # Worker 的 exit 信息是检测时观察到的出口地理信息，优先于 VPN Gate
+        # 源数据；Worker 没有返回有效国家码时，再回退到源数据。
+        exit_info = node.get("exit") if isinstance(node.get("exit"), dict) else {}
+        exit_code = str(exit_info.get("country_code") or "").strip().upper()
+        source_code = str(node.get("country_code") or "").strip().upper()
+        if re.fullmatch(r"[A-Z]{2}", exit_code):
+            code = exit_code
+            country_source = "worker_exit"
+        elif re.fullmatch(r"[A-Z]{2}", source_code):
+            code = source_code
+            country_source = "vpngate_source"
+        else:
+            code = "??"
+            country_source = "unknown"
+
+        exit_country = str(exit_info.get("country") or "").strip()
+        source_country = str(node.get("country") or "").strip()
+        name = COUNTRY_ZH.get(code) or exit_country or source_country or code
+
+        # 复制节点后再写入最终采用的国家信息，避免改动原始检测结果。
+        normalized_node = dict(node)
+        normalized_node["country"] = name
+        normalized_node["country_code"] = code
+        normalized_node["country_source"] = country_source
+
         group = countries.setdefault(
             code, {"code": code, "name": name, "count": 0, "residential": 0, "datacenter": 0, "unknown": 0, "nodes": []}
         )
         if group["name"] == code and name:
             group["name"] = name
-        group["nodes"].append(node)
+        group["nodes"].append(normalized_node)
 
     for group in countries.values():
         group["count"] = len(group["nodes"])

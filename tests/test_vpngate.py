@@ -336,6 +336,70 @@ def test_build_outputs_stats_and_country_grouping():
     assert "available" not in data
 
 
+def test_build_outputs_prefers_worker_exit_country_over_source():
+    results = [
+        {
+            "host": "exit-korea.opengw.net",
+            "port": 443,
+            "success": True,
+            "country": "Japan",
+            "country_code": "JP",
+            "exit": {"ip": "203.0.113.10", "country": "Korea Republic of", "country_code": "KR"},
+            "residential": "residential",
+            "latency_ms": 35,
+            "worker_error": False,
+        }
+    ]
+    data = vpngate.build_outputs(results, 1, 1, "", 1.0, 0)
+    assert "KR" in data["countries"]
+    assert "JP" not in data["countries"]
+    node = data["countries"]["KR"]["nodes"][0]
+    assert node["country"] == "韩国"
+    assert node["country_code"] == "KR"
+    assert node["country_source"] == "worker_exit"
+
+
+def test_build_outputs_falls_back_to_vpngate_country_when_worker_country_missing():
+    results = [
+        {
+            "host": "source-japan.opengw.net",
+            "port": 443,
+            "success": True,
+            "country": "Japan",
+            "country_code": "JP",
+            "exit": {"ip": "203.0.113.11", "country": "", "country_code": "??"},
+            "residential": "residential",
+            "latency_ms": 35,
+            "worker_error": False,
+        }
+    ]
+    data = vpngate.build_outputs(results, 1, 1, "", 1.0, 0)
+    node = data["countries"]["JP"]["nodes"][0]
+    assert node["country"] == "日本"
+    assert node["country_code"] == "JP"
+    assert node["country_source"] == "vpngate_source"
+
+
+def test_build_outputs_keeps_unknown_when_both_country_codes_missing():
+    results = [
+        {
+            "host": "unknown-country.opengw.net",
+            "port": 443,
+            "success": True,
+            "country": "",
+            "country_code": "",
+            "exit": {"country": "", "country_code": ""},
+            "residential": "unknown",
+            "latency_ms": None,
+            "worker_error": False,
+        }
+    ]
+    data = vpngate.build_outputs(results, 1, 1, "", 1.0, 0)
+    assert "??" in data["countries"]
+    assert data["countries"]["??"]["name"] == "??"
+    assert vpngate.country_flag(data["countries"]["??"]["code"]) == "🌐"
+
+
 def test_atomic_write_text(tmp_path):
     target = tmp_path / "out" / "nodes.txt"
     vpngate.atomic_write_text(str(target), "line1\nline2\n")

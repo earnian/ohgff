@@ -99,6 +99,12 @@ jobs:
           CHECK_CONCURRENCY: '5'
           CHECK_TIMEOUT: '25'
           MAX_CHECK_NODES: '0'
+          CHECK_RETRIES: '1'
+          EDGE_PER_NODE: '2'
+          FAST_LATENCY_MS: '1500'
+          EDGE_PROBE_TIMEOUT: '3.5'
+          PROBE_EDGES: '1'
+          MERGE_MIRROR: '1'
           MIN_SUCCESS_RATIO: '0'
         run: python vpngate.py
       - name: Ensure GitHub Pages is enabled

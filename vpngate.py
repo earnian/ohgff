@@ -56,6 +56,22 @@ SCHEMA_VERSION = 1
 
 SOURCE_IDS = tuple(f"S{i}" for i in range(1, 7))
 
+ALLOWED_COUNTRY_CODES = frozenset({"JP", "SG", "US", "CA", "HK", "TW", "KR"})
+COUNTRY_NAME_TO_CODE = {
+    "JAPAN": "JP",
+    "SINGAPORE": "SG",
+    "UNITED STATES": "US",
+    "UNITED STATES OF AMERICA": "US",
+    "USA": "US",
+    "CANADA": "CA",
+    "HONG KONG": "HK",
+    "TAIWAN": "TW",
+    "SOUTH KOREA": "KR",
+    "KOREA": "KR",
+    "KOREA REPUBLIC OF": "KR",
+    "REPUBLIC OF KOREA": "KR",
+}
+
 DEFAULT_VPNGATE_EXTRA_MIRRORS = (
     "https://raw.githubusercontent.com/rainsstory/vpngate-mirror/main/api/iphone/index.html",
     "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
@@ -973,6 +989,23 @@ def dedupe_nodes(nodes: Iterable[Node]) -> list[Node]:
 
 
 
+def filter_allowed_countries(nodes: Iterable[Node]) -> tuple[list[Node], int]:
+    """只把指定的七个国家/地区送入 Worker；未知地区也不送测。"""
+    allowed: list[Node] = []
+    excluded = 0
+    for node in nodes:
+        code = (node.country_code or "").strip().upper()
+        if code not in ALLOWED_COUNTRY_CODES:
+            country_name = re.sub(r"\s+", " ", (node.country or "").strip()).upper()
+            code = COUNTRY_NAME_TO_CODE.get(country_name, "")
+        if code in ALLOWED_COUNTRY_CODES:
+            node.country_code = code
+            allowed.append(node)
+        else:
+            excluded += 1
+    return allowed, excluded
+
+
 def prioritize(nodes: list[Node]) -> list[Node]:
     """按 Ping 升序、Score 降序预排序，让抽样先测质量更好的节点。"""
     return sorted(
@@ -1116,39 +1149,6 @@ def check_one(
             break
     result["attempts"] = attempts
     return result
-
-
-def probe_tcp(node: dict[str, Any], timeout: float = 4.0) -> dict[str, Any]:
-    """从 GitHub Actions Runner 直接探测 SSTP 目标 TCP 端口；仅作诊断，不参与节点筛选。"""
-    host = str(node.get("host") or "").strip()
-    try:
-        port = int(node.get("port") or 0)
-        if not host or not 1 <= port <= 65535:
-            raise ValueError("invalid endpoint")
-        started = time.monotonic()
-        with socket.create_connection((host, port), timeout=timeout):
-            return {
-                "tcp_probe": "reachable",
-                "tcp_probe_ms": round((time.monotonic() - started) * 1000, 1),
-                "tcp_probe_error": None,
-            }
-    except Exception as exc:  # noqa: BLE001 - 诊断失败不影响订阅生成
-        return {
-            "tcp_probe": "failed",
-            "tcp_probe_ms": None,
-            "tcp_probe_error": type(exc).__name__,
-        }
-
-
-def probe_successful_nodes(results: list[dict[str, Any]], concurrency: int = 20) -> None:
-    """给 Worker 检测成功的节点增加 TCP 可达性诊断，不据此删除节点。"""
-    targets = [item for item in results if item.get("success")]
-    if not targets:
-        return
-    with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-        futures = {pool.submit(probe_tcp, item): item for item in targets}
-        for future in as_completed(futures):
-            futures[future].update(future.result())
 
 
 def check_all(
@@ -1412,8 +1412,6 @@ def build_outputs(
         "residential_est": sum(1 for n in available if n.get("residential") == "residential"),
         "datacenter_est": sum(1 for n in available if n.get("residential") == "datacenter"),
         "unknown_est": sum(1 for n in available if n.get("residential") == "unknown"),
-        "tcp_reachable": sum(1 for n in available if n.get("tcp_probe") == "reachable"),
-        "tcp_failed": sum(1 for n in available if n.get("tcp_probe") == "failed"),
     }
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1436,7 +1434,7 @@ def country_flag(code: str) -> str:
 
 
 def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -> str:
-    """输出所有 Worker 检测成功的去重节点；按类型和延迟排序，不用它们淘汰节点。"""
+    """输出七国白名单内 Worker 检测成功的家宽/未知节点；延迟只用于排序和备份入口分配。"""
     if not edge_hosts:
         raise ConfigError("优选入口池为空，无法生成订阅")
     lines: list[str] = []
@@ -1450,6 +1448,8 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
     type_labels = {"residential": "家宽", "datacenter": "机房", "unknown": "未知"}
 
     for code, group in ordered:
+        if code not in ALLOWED_COUNTRY_CODES:
+            continue
         name = COUNTRY_ZH.get(code) or group.get("name") or code
         flag = country_flag(code)
         nodes = sorted(
@@ -1464,6 +1464,9 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             node_type = node.get("residential")
             if node_type not in type_labels:
                 node_type = "unknown"
+            if node_type == "datacenter":
+                continue
+
             link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
             if link in seen_links:
                 continue
@@ -1535,7 +1538,7 @@ def build_source_summary(
     rows: list[dict[str, Any]],
     sstp_nodes: list[Node],
     deduped_nodes: list[Node],
-    deduped_nodes: list[Node],
+    country_nodes: list[Node],
     results: list[dict[str, Any]],
 ) -> list[str]:
     """按 S1..S6 汇总来源贡献；跨源重复节点会分别计入其所属来源。"""
@@ -1549,12 +1552,12 @@ def build_source_summary(
         raw_count = sum(source_id in ids_for(item) for item in rows)
         parsed_count = sum(source_id in ids_for(item) for item in sstp_nodes)
         deduped_count = sum(source_id in ids_for(item) for item in deduped_nodes)
-        candidate_count = sum(source_id in ids_for(item) for item in deduped_nodes)
+        allowed_count = sum(source_id in ids_for(item) for item in country_nodes)
         checked = [item for item in results if source_id in ids_for(item)]
         success = sum(bool(item.get("success")) for item in checked)
         lines.append(
             f"- {source_id}：原始 {raw_count} / SSTP {parsed_count} / 去重 {deduped_count} "
-            f"/ 候选 {candidate_count} / 实际送测 {len(checked)} / 成功 {success}"
+            f"/ 七国白名单 {allowed_count} / 实际送测 {len(checked)} / 成功 {success}"
         )
     return lines
 
@@ -1585,10 +1588,9 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
             handle.write(f"- 检测成功：{int(stats.get('success') or 0)}\n")
             handle.write(f"- 检测失败：{int(stats.get('failed') or 0)}\n")
             handle.write(f"- 可用国家/地区：{int(stats.get('countries') or 0)}\n")
-            handle.write(f"- 最终订阅节点：{nodes_count}\n")
-            handle.write(f"- TCP 端口可连接：{int(stats.get('tcp_reachable') or 0)}\n")
-            handle.write(f"- TCP 端口不可连接：{int(stats.get('tcp_failed') or 0)}\n\n")
-            handle.write("注：TCP 探测仅作诊断，不会据此剔除节点；端口可连接不等于 SSTP/V2RayN 代理可用。\n\n")
+            handle.write(f"- 七国白名单过滤排除：{int(stats.get('country_filtered') or 0)} 个（Worker 检测前）\n")
+            handle.write(f"- 机房节点未写入订阅：{int(stats.get('datacenter_est') or 0)} 个\n")
+            handle.write(f"- 最终订阅入口条目（含备用入口）：{nodes_count} 条\n")
             handle.write("## 国家/地区分布\n\n")
             handle.write("\n".join(country_lines) + "\n\n")
             handle.write("## 数据源表现（跨源重复节点会分别计入对应来源）\n\n")
@@ -1611,8 +1613,8 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
             "worker_errors": int(stats.get("worker_errors") or 0),
             "timed_out": int(stats.get("timed_out") or 0),
             "nodes_count": nodes_count,
-            "tcp_reachable": int(stats.get("tcp_reachable") or 0),
-            "tcp_failed": int(stats.get("tcp_failed") or 0),
+            "country_filtered": int(stats.get("country_filtered") or 0),
+            "datacenter_excluded": int(stats.get("datacenter_est") or 0),
         }
         with open(output_path, "a", encoding="utf-8") as handle:
             for key, value in values.items():
@@ -1651,21 +1653,21 @@ def main() -> None:
         die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
 
     deduped_nodes = dedupe_nodes(sstp_nodes)
-    if not deduped_nodes:
-        die("VPN GATE", "去重后没有 SSTP 候选节点，保留上一次订阅")
+    country_nodes, country_filtered = filter_allowed_countries(deduped_nodes)
+    if not country_nodes:
+        die("VPN GATE", "七个允许地区内没有 SSTP 候选节点，保留上一次订阅")
 
-    # 不在 Worker 前按国家/地区筛选；所有来源的去重候选都参与实测。
-    unique_nodes = prioritize(deduped_nodes)
+    unique_nodes = prioritize(country_nodes)
     if cfg.max_check_nodes > 0:
         unique_nodes = unique_nodes[: cfg.max_check_nodes]
 
     log(
         "VPN GATE",
-        f"去重后 {len(deduped_nodes)} 个；不按国家/地区筛除；本轮送测 {len(unique_nodes)} 个",
+        f"去重后 {len(deduped_nodes)} 个；七国白名单保留 {len(country_nodes)} 个，"
+        f"Worker 检测前排除其他地区 {country_filtered} 个；本轮送测 {len(unique_nodes)} 个",
     )
 
     results, timed_out = check_all(unique_nodes, session, cfg)
-    probe_successful_nodes(results)
 
     success = [r for r in results if r.get("success")]
     failed = [r for r in results if not r.get("success")]
@@ -1696,8 +1698,9 @@ def main() -> None:
         duration_s=time.time() - started,
         timed_out=timed_out,
     )
+    data["stats"]["country_filtered"] = country_filtered
     data["stats"]["source_summary"] = build_source_summary(
-        rows, sstp_nodes, deduped_nodes, results
+        rows, sstp_nodes, deduped_nodes, country_nodes, results
     )
 
     edge_hosts = get_combined_edge_hosts(cfg, session)
@@ -1705,7 +1708,7 @@ def main() -> None:
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
     log(
         "RESULT",
-        f"订阅生成完成：{nodes_count} 条订阅入口；所有 Worker 检测成功的去重节点均保留",
+        f"订阅生成完成：{nodes_count} 条入口；七国白名单内的家宽/未知成功节点均保留，不按 3000ms 延迟淘汰",
     )
     write_step_summary(data, nodes_count, cfg)
     log("RESULT", "处理完成")

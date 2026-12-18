@@ -155,11 +155,13 @@ def test_to_sstp_nodes_keeps_full_domain_and_skips_missing_proto():
             "country_long": "Japan",
             "country_short": "JP",
             "config_b64": b64("proto tcp\nremote 1.1.1.2 443\n"),
+            "_source_ids": ["S1", "S4"],
         },
     ]
     nodes = vpngate.to_sstp_nodes(rows)
     assert len(nodes) == 1
     assert nodes[0].host == "public-vpn-10.opengw.net"
+    assert nodes[0].source_ids == ("S1", "S4")
 
 
 def test_parse_mirror_json_reads_servers():
@@ -190,27 +192,42 @@ def test_parse_mirror_json_reads_servers():
 # ---------------------------------------------------------------------------
 def test_dedupe_and_prioritize():
     nodes = [
-        Node("b.opengw.net", 443, "1.1.1.2", "Japan", "JP", ping=100, score=1),
-        Node("a.opengw.net", 443, "1.1.1.1", "Japan", "JP", ping=None, score=5),
-        Node("b.opengw.net", 443, "1.1.1.2", "Japan", "JP", ping=100, score=1),
-        Node("c.opengw.net", 443, "1.1.1.3", "Japan", "JP", ping=20, score=3),
+        Node("b.opengw.net", 443, "1.1.1.2", "Japan", "JP", ping=100, score=1, source_ids=("S1",)),
+        Node("a.opengw.net", 443, "1.1.1.1", "Japan", "JP", ping=None, score=5, source_ids=("S2",)),
+        Node("b.opengw.net", 443, "1.1.1.2", "Japan", "JP", ping=100, score=1, source_ids=("S3",)),
+        Node("c.opengw.net", 443, "1.1.1.3", "Japan", "JP", ping=20, score=3, source_ids=("S4",)),
     ]
     unique = vpngate.dedupe_nodes(nodes)
     assert len(unique) == 3
+    assert unique[0].source_ids == ("S1", "S3")
     ordered = vpngate.prioritize(unique)
     assert [n.host for n in ordered] == ["c.opengw.net", "b.opengw.net", "a.opengw.net"]
 
 
+def test_filter_allowed_countries_excludes_other_regions_before_worker():
+    nodes = [
+        Node("jp.opengw.net", 443, "1.1.1.1", "Japan", "JP"),
+        Node("sg.opengw.net", 443, "1.1.1.2", "Singapore", "SG"),
+        Node("fr.opengw.net", 443, "1.1.1.3", "France", "FR"),
+        Node("hk.opengw.net", 443, "1.1.1.4", "Hong Kong", ""),
+    ]
+    allowed, excluded = vpngate.filter_allowed_countries(nodes)
+    assert [node.country_code for node in allowed] == ["JP", "SG", "HK"]
+    assert excluded == 1
+
+
 def test_dedupe_uses_ip_and_port_as_secondary_key():
     nodes = [
-        Node("alias-a.opengw.net", 443, "203.0.113.8", "Japan", "JP"),
-        Node("alias-b.opengw.net", 443, "203.0.113.8", "Japan", "JP"),
+        Node("alias-a.opengw.net", 443, "203.0.113.8", "Japan", "JP", source_ids=("S1",)),
+        Node("alias-b.opengw.net", 443, "203.0.113.8", "Japan", "JP", source_ids=("S2",)),
         Node("alias-b.opengw.net", 8443, "203.0.113.8", "Japan", "JP"),
     ]
-    assert [(n.host, n.port) for n in vpngate.dedupe_nodes(nodes)] == [
+    unique = vpngate.dedupe_nodes(nodes)
+    assert [(n.host, n.port) for n in unique] == [
         ("alias-a.opengw.net", 443),
         ("alias-b.opengw.net", 8443),
     ]
+    assert unique[0].source_ids == ("S1", "S2")
 
 
 def test_check_one_retries_transient_failure(monkeypatch):
@@ -232,14 +249,15 @@ def test_check_one_retries_transient_failure(monkeypatch):
     assert result["attempts"] == 2
 
 
-def test_build_nodes_text_adds_backup_entries_for_residential():
-    cfg = make_config(edge_per_node=2, fast_latency_ms=0)
+def test_build_nodes_text_emits_one_entry_per_node_and_source_tag():
+    cfg = make_config(edge_per_node=3, fast_latency_ms=0)
     edges = ["edge-a.example.com:443", "edge-b.example.com:8443"]
     text = vpngate.build_nodes_text(sample_data(), edges, cfg)
     residential = [line for line in text.splitlines() if "sstp://vpn:vpn@a.opengw.net:443" in line]
-    assert len(residential) == 2
+    assert len(residential) == 1
     assert "edge-a.example.com:443" in residential[0]
-    assert "edge-b.example.com:8443" in residential[1]
+    assert "JP-家宽-S1+S3" in residential[0]
+
 
 
 def test_classify_prefers_worker_flag():
@@ -268,27 +286,27 @@ def sample_data():
                 "datacenter": 1,
                 "unknown": 0,
                 "nodes": [
-                    {"host": "a.opengw.net", "port": 443, "residential": "residential", "latency_ms": 30},
-                    {"host": "b.opengw.net", "port": 443, "residential": "residential", "latency_ms": 50},
-                    {"host": "c.opengw.net", "port": 443, "residential": "datacenter", "latency_ms": 10},
+                    {"host": "a.opengw.net", "port": 443, "residential": "residential", "latency_ms": 30, "source_ids": ["S1", "S3"]},
+                    {"host": "b.opengw.net", "port": 443, "residential": "residential", "latency_ms": 50, "source_ids": ["S2"]},
+                    {"host": "c.opengw.net", "port": 443, "residential": "datacenter", "latency_ms": 10, "source_ids": ["S4"]},
                 ],
             }
         }
     }
 
 
-def test_build_nodes_text_keeps_all_successful_types_without_country_cap():
+def test_build_nodes_text_excludes_datacenter_and_keeps_residential():
     cfg = make_config(max_residential_per_country=1, max_datacenter_per_country=1)
     text = vpngate.build_nodes_text(sample_data(), ["a.example.com:443"], cfg)
     lines = text.strip().splitlines()
-    assert len(lines) == 3
-    assert any("#🇯🇵日本 JP-家宽$sstp://vpn:vpn@a.opengw.net:443" in line for line in lines)
-    assert any("#🇯🇵日本 JP-家宽$sstp://vpn:vpn@b.opengw.net:443" in line for line in lines)
-    assert any("#🇯🇵日本 JP-机房$sstp://vpn:vpn@c.opengw.net:443" in line for line in lines)
+    assert len(lines) == 2
+    assert any("JP-家宽-S1+S3" in line and "a.opengw.net:443" in line for line in lines)
+    assert any("JP-家宽-S2" in line and "b.opengw.net:443" in line for line in lines)
+    assert not any("机房" in line for line in lines)
 
 
 def test_build_nodes_text_sanitizes_remark_and_dedupes_links():
-    data = {"countries": {"XX": {"code": "XX", "name": "Bad#Name$X", "nodes": [
+    data = {"countries": {"JP": {"code": "JP", "name": "Bad#Name$X", "nodes": [
         {"host": "a.opengw.net", "port": 443, "residential": "residential", "latency_ms": 5},
         {"host": "a.opengw.net", "port": 443, "residential": "unknown", "latency_ms": 5},
     ]}}}
@@ -299,6 +317,17 @@ def test_build_nodes_text_sanitizes_remark_and_dedupes_links():
     assert "#" in lines[0]
     remark = lines[0].split("#", 1)[1].split("$", 1)[0]
     assert "#" not in remark and "$" not in remark
+
+
+def test_build_nodes_text_excludes_latency_over_3000_but_keeps_unknown_latency():
+    data = {"countries": {"JP": {"code": "JP", "name": "日本", "nodes": [
+        {"host": "slow.opengw.net", "port": 443, "residential": "residential", "latency_ms": 3001, "source_ids": ["S1"]},
+        {"host": "unknown-latency.opengw.net", "port": 443, "residential": "unknown", "latency_ms": None, "source_ids": ["S2"]},
+    ]}}}
+    text = vpngate.build_nodes_text(data, ["edge.example.com:443"], make_config())
+    assert "slow.opengw.net" not in text
+    assert "unknown-latency.opengw.net" in text
+    assert "JP-未知-S2" in text
 
 
 def test_build_nodes_text_requires_edge_pool():
@@ -412,4 +441,20 @@ def test_build_edge_probe_request_uses_real_http_crlf():
     assert b"Host: cloudflare.com\r\n" in request
     assert request.endswith(b"\r\n\r\n")
     assert b"\\r\\n" not in request
+
+
+def test_probe_edge_hosts_preserves_configured_order(monkeypatch):
+    endpoint_latencies = {
+        "first.example.com:443": 900,
+        "second.example.com:443": 5,
+        "third.example.com:8443": 30,
+    }
+
+    def fake_probe(endpoint, timeout):
+        _host, port = vpngate.split_host_port(endpoint)
+        return endpoint, port, True, endpoint_latencies[endpoint]
+
+    monkeypatch.setattr(vpngate, "probe_one_edge", fake_probe)
+    endpoints = list(endpoint_latencies)
+    assert vpngate.probe_edge_hosts(endpoints, 1.0) == endpoints
 

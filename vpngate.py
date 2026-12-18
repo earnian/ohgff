@@ -376,7 +376,7 @@ class Config:
                 else DEFAULT_VPNGATE_EXTRA_MIRRORS
             ),
             check_retries=_env_int("CHECK_RETRIES", 1, minimum=0),
-            edge_per_node=_env_int("EDGE_PER_NODE", 1, minimum=1),
+            edge_per_node=_env_int("EDGE_PER_NODE", 2, minimum=1),
             fast_latency_ms=_env_int("FAST_LATENCY_MS", 1500, minimum=0),
             edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5),
             probe_edges=os.environ.get("PROBE_EDGES", "1").strip().lower() not in {"0", "false", "no", "off"},
@@ -1363,13 +1363,7 @@ def build_outputs(
         exit_info = node.get("exit") if isinstance(node.get("exit"), dict) else {}
         exit_code = str(exit_info.get("country_code") or "").strip().upper()
         source_code = str(node.get("country_code") or "").strip().upper()
-        if exit_code in ALLOWED_COUNTRY_CODES:
-            code = exit_code
-            country_source = "worker_exit"
-        elif source_code in ALLOWED_COUNTRY_CODES:
-            code = source_code
-            country_source = "vpngate_source"
-        elif re.fullmatch(r"[A-Z]{2}", exit_code):
+        if re.fullmatch(r"[A-Z]{2}", exit_code):
             code = exit_code
             country_source = "worker_exit"
         elif re.fullmatch(r"[A-Z]{2}", source_code):
@@ -1475,12 +1469,37 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
                 continue
             seen_links.add(link)
 
-            entry = edge_hosts[index % len(edge_hosts)]
-            index += 1
+            latency = node.get("latency_ms")
+            is_fast = False
+            try:
+                is_fast = latency is not None and float(latency) <= cfg.fast_latency_ms
+            except (TypeError, ValueError):
+                pass
+
+            # 恢复原项目的备用入口策略：家宽或低延迟节点分配多条入口。
+            copies = cfg.edge_per_node if (node_type == "residential" or is_fast) else 1
+            copies = max(1, min(copies, len(edge_hosts)))
+
+            selected: list[str] = []
+            used_hosts: set[str] = set()
+            scanned = 0
+            while len(selected) < copies and scanned < len(edge_hosts):
+                entry = edge_hosts[index % len(edge_hosts)]
+                index += 1
+                scanned += 1
+                entry_host, _ = split_host_port(entry, 443)
+                if entry_host not in used_hosts:
+                    used_hosts.add(entry_host)
+                    selected.append(entry)
+
             source_labels = _normalize_source_ids(node.get("source_ids") or node.get("_source_ids"))
             source_suffix = f"-{'+'.join(source_labels)}" if source_labels else ""
-            remark = sanitize_remark(f"{flag}{name} {code}-{type_labels[node_type]}{source_suffix}")
-            lines.append(f"{entry}#{remark}$" + link)
+            for line_index, entry in enumerate(selected, start=1):
+                backup_suffix = f"-备{line_index}" if len(selected) > 1 else ""
+                remark = sanitize_remark(
+                    f"{flag}{name} {code}-{type_labels[node_type]}{source_suffix}{backup_suffix}"
+                )
+                lines.append(f"{entry}#{remark}$" + link)
 
     return "\n".join(lines) + ("\n" if lines else "")
 

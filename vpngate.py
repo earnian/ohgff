@@ -54,21 +54,6 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SCHEMA_VERSION = 1
 
-ALLOWED_COUNTRY_CODES = frozenset({"JP", "SG", "US", "CA", "HK", "TW", "KR"})
-COUNTRY_NAME_TO_CODE = {
-    "JAPAN": "JP",
-    "SINGAPORE": "SG",
-    "UNITED STATES": "US",
-    "UNITED STATES OF AMERICA": "US",
-    "USA": "US",
-    "CANADA": "CA",
-    "HONG KONG": "HK",
-    "TAIWAN": "TW",
-    "SOUTH KOREA": "KR",
-    "KOREA": "KR",
-    "KOREA REPUBLIC OF": "KR",
-    "REPUBLIC OF KOREA": "KR",
-}
 SOURCE_IDS = tuple(f"S{i}" for i in range(1, 7))
 
 DEFAULT_VPNGATE_EXTRA_MIRRORS = (
@@ -347,7 +332,6 @@ class Config:
     edge_probe_timeout: float = 3.5
     probe_edges: bool = True
     merge_mirror: bool = True
-    max_subscription_latency_ms: int = 3000
 
     @classmethod
     def load(cls) -> "Config":
@@ -394,7 +378,6 @@ class Config:
             check_retries=_env_int("CHECK_RETRIES", 1, minimum=0),
             edge_per_node=_env_int("EDGE_PER_NODE", 1, minimum=1),
             fast_latency_ms=_env_int("FAST_LATENCY_MS", 1500, minimum=0),
-            max_subscription_latency_ms=_env_int("MAX_SUBSCRIPTION_LATENCY_MS", 3000, minimum=0),
             edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5),
             probe_edges=os.environ.get("PROBE_EDGES", "1").strip().lower() not in {"0", "false", "no", "off"},
             merge_mirror=os.environ.get("MERGE_MIRROR", "1").strip().lower() not in {"0", "false", "no", "off"},
@@ -989,23 +972,6 @@ def dedupe_nodes(nodes: Iterable[Node]) -> list[Node]:
     return unique
 
 
-def filter_allowed_countries(nodes: Iterable[Node]) -> tuple[list[Node], int]:
-    """仅保留指定地区。此过滤在调用 Worker 前执行，未知地区也不送测。"""
-    allowed: list[Node] = []
-    excluded = 0
-    for node in nodes:
-        code = (node.country_code or "").strip().upper()
-        if code not in ALLOWED_COUNTRY_CODES:
-            country_name = re.sub(r"\s+", " ", (node.country or "").strip()).upper()
-            code = COUNTRY_NAME_TO_CODE.get(country_name, "")
-        if code in ALLOWED_COUNTRY_CODES:
-            node.country_code = code
-            allowed.append(node)
-        else:
-            excluded += 1
-    return allowed, excluded
-
-
 
 def prioritize(nodes: list[Node]) -> list[Node]:
     """按 Ping 升序、Score 降序预排序，让抽样先测质量更好的节点。"""
@@ -1476,7 +1442,7 @@ def country_flag(code: str) -> str:
 
 
 def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -> str:
-    """只输出白名单地区的家宽/未知节点；机房和超阈值节点不进入日常订阅。"""
+    """输出所有 Worker 检测成功的去重节点；按类型和延迟排序，不用它们淘汰节点。"""
     if not edge_hosts:
         raise ConfigError("优选入口池为空，无法生成订阅")
     lines: list[str] = []
@@ -1490,8 +1456,6 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
     type_labels = {"residential": "家宽", "datacenter": "机房", "unknown": "未知"}
 
     for code, group in ordered:
-        if code not in ALLOWED_COUNTRY_CODES:
-            continue
         name = COUNTRY_ZH.get(code) or group.get("name") or code
         flag = country_flag(code)
         nodes = sorted(
@@ -1506,16 +1470,6 @@ def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -
             node_type = node.get("residential")
             if node_type not in type_labels:
                 node_type = "unknown"
-            if node_type == "datacenter":
-                continue
-
-            latency = node.get("latency_ms")
-            try:
-                if latency is not None and float(latency) > cfg.max_subscription_latency_ms:
-                    continue
-            except (TypeError, ValueError):
-                pass
-
             link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
             if link in seen_links:
                 continue
@@ -1562,7 +1516,7 @@ def build_source_summary(
     rows: list[dict[str, Any]],
     sstp_nodes: list[Node],
     deduped_nodes: list[Node],
-    country_nodes: list[Node],
+    deduped_nodes: list[Node],
     results: list[dict[str, Any]],
 ) -> list[str]:
     """按 S1..S6 汇总来源贡献；跨源重复节点会分别计入其所属来源。"""
@@ -1576,35 +1530,14 @@ def build_source_summary(
         raw_count = sum(source_id in ids_for(item) for item in rows)
         parsed_count = sum(source_id in ids_for(item) for item in sstp_nodes)
         deduped_count = sum(source_id in ids_for(item) for item in deduped_nodes)
-        allowed_count = sum(source_id in ids_for(item) for item in country_nodes)
+        candidate_count = sum(source_id in ids_for(item) for item in deduped_nodes)
         checked = [item for item in results if source_id in ids_for(item)]
         success = sum(bool(item.get("success")) for item in checked)
         lines.append(
             f"- {source_id}：原始 {raw_count} / SSTP {parsed_count} / 去重 {deduped_count} "
-            f"/ 白名单 {allowed_count} / 实际送测 {len(checked)} / 成功 {success}"
+            f"/ 候选 {candidate_count} / 实际送测 {len(checked)} / 成功 {success}"
         )
     return lines
-
-
-def subscription_exclusion_counts(data: dict[str, Any], cfg: Config) -> tuple[int, int]:
-    """返回订阅阶段排除的机房数与高延迟非机房数。"""
-    nodes = [
-        node
-        for group in data.get("countries", {}).values()
-        for node in group.get("nodes", [])
-    ]
-    datacenter_count = sum(1 for node in nodes if node.get("residential") == "datacenter")
-    high_latency_count = 0
-    for node in nodes:
-        if node.get("residential") == "datacenter":
-            continue
-        latency = node.get("latency_ms")
-        try:
-            if latency is not None and float(latency) > cfg.max_subscription_latency_ms:
-                high_latency_count += 1
-        except (TypeError, ValueError):
-            continue
-    return datacenter_count, high_latency_count
 
 
 def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> None:
@@ -1633,9 +1566,6 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
             handle.write(f"- 检测成功：{int(stats.get('success') or 0)}\n")
             handle.write(f"- 检测失败：{int(stats.get('failed') or 0)}\n")
             handle.write(f"- 可用国家/地区：{int(stats.get('countries') or 0)}\n")
-            handle.write(f"- 国家白名单过滤排除：{int(stats.get('country_filtered') or 0)} 个（Worker 检测前）\n")
-            handle.write(f"- 机房节点未写入订阅：{int(stats.get('datacenter_excluded') or 0)} 个\n")
-            handle.write(f"- 超过 {cfg.max_subscription_latency_ms}ms 未写入订阅：{int(stats.get('latency_excluded') or 0)} 个\n")
             handle.write(f"- 最终订阅节点：{nodes_count}\n")
             handle.write(f"- TCP 端口可连接：{int(stats.get('tcp_reachable') or 0)}\n")
             handle.write(f"- TCP 端口不可连接：{int(stats.get('tcp_failed') or 0)}\n\n")
@@ -1664,9 +1594,6 @@ def write_step_summary(data: dict[str, Any], nodes_count: int, cfg: Config) -> N
             "nodes_count": nodes_count,
             "tcp_reachable": int(stats.get("tcp_reachable") or 0),
             "tcp_failed": int(stats.get("tcp_failed") or 0),
-            "country_filtered": int(stats.get("country_filtered") or 0),
-            "datacenter_excluded": int(stats.get("datacenter_excluded") or 0),
-            "latency_excluded": int(stats.get("latency_excluded") or 0),
         }
         with open(output_path, "a", encoding="utf-8") as handle:
             for key, value in values.items():
@@ -1705,18 +1632,17 @@ def main() -> None:
         die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
 
     deduped_nodes = dedupe_nodes(sstp_nodes)
-    country_nodes, country_filtered = filter_allowed_countries(deduped_nodes)
-    if not country_nodes:
-        die("VPN GATE", "七个允许地区内没有 SSTP 候选节点，保留上一次订阅")
+    if not deduped_nodes:
+        die("VPN GATE", "去重后没有 SSTP 候选节点，保留上一次订阅")
 
-    unique_nodes = prioritize(country_nodes)
+    # 不在 Worker 前按国家/地区筛选；所有来源的去重候选都参与实测。
+    unique_nodes = prioritize(deduped_nodes)
     if cfg.max_check_nodes > 0:
         unique_nodes = unique_nodes[: cfg.max_check_nodes]
 
     log(
         "VPN GATE",
-        f"去重后 {len(deduped_nodes)} 个；七个允许地区保留 {len(country_nodes)} 个，"
-        f"Worker 检测前排除其他地区 {country_filtered} 个；本轮送测 {len(unique_nodes)} 个",
+        f"去重后 {len(deduped_nodes)} 个；不按国家/地区筛除；本轮送测 {len(unique_nodes)} 个",
     )
 
     results, timed_out = check_all(unique_nodes, session, cfg)
@@ -1751,21 +1677,16 @@ def main() -> None:
         duration_s=time.time() - started,
         timed_out=timed_out,
     )
-    data["stats"]["country_filtered"] = country_filtered
     data["stats"]["source_summary"] = build_source_summary(
-        rows, sstp_nodes, deduped_nodes, country_nodes, results
+        rows, sstp_nodes, deduped_nodes, results
     )
-    datacenter_excluded, latency_excluded = subscription_exclusion_counts(data, cfg)
-    data["stats"]["datacenter_excluded"] = datacenter_excluded
-    data["stats"]["latency_excluded"] = latency_excluded
 
     edge_hosts = get_combined_edge_hosts(cfg, session)
     data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts)
     nodes_count = len([line for line in nodes_text.splitlines() if line.strip()])
     log(
         "RESULT",
-        f"最终订阅 {nodes_count} 个：保留家宽/未知，排除机房 {datacenter_excluded} 个、"
-        f"高延迟 {latency_excluded} 个；每个节点仅使用一条优选入口",
+        f"订阅生成完成：{nodes_count} 条订阅入口；所有 Worker 检测成功的去重节点均保留",
     )
     write_step_summary(data, nodes_count, cfg)
     log("RESULT", "处理完成")

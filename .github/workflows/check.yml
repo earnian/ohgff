@@ -100,9 +100,8 @@ jobs:
           CHECK_TIMEOUT: '25'
           MAX_CHECK_NODES: '0'
           CHECK_RETRIES: '1'
-          EDGE_PER_NODE: '1'
+          EDGE_PER_NODE: '2'
           FAST_LATENCY_MS: '1500'
-          MAX_SUBSCRIPTION_LATENCY_MS: '3000'
           EDGE_PROBE_TIMEOUT: '3.5'
           PROBE_EDGES: '1'
           MERGE_MIRROR: '1'
@@ -190,9 +189,6 @@ jobs:
           TIMED_OUT: ${{ steps.pipeline.outputs.timed_out }}
           COUNTRY_SUMMARY: ${{ steps.pipeline.outputs.country_summary }}
           SOURCE_SUMMARY: ${{ steps.pipeline.outputs.source_summary }}
-          COUNTRY_FILTERED: ${{ steps.pipeline.outputs.country_filtered }}
-          DATACENTER_EXCLUDED: ${{ steps.pipeline.outputs.datacenter_excluded }}
-          LATENCY_EXCLUDED: ${{ steps.pipeline.outputs.latency_excluded }}
         shell: bash
         run: |
           if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then
@@ -228,10 +224,7 @@ jobs:
           • 数据中心节点：${DATACENTER:-0} 个
           • 类型未识别：${UNKNOWN:-0} 个
 
-          <b>最终订阅节点：${NODES_COUNT:-0} 个</b>
-          • 国家白名单过滤（Worker 前）：${COUNTRY_FILTERED:-0} 个
-          • 机房未进入订阅：${DATACENTER_EXCLUDED:-0} 个
-          • 超过 3000ms 未进入订阅：${LATENCY_EXCLUDED:-0} 个
+          <b>最终订阅入口条目（含备用入口）：${NODES_COUNT:-0} 条</b>
 
           <b>各国家/地区可用节点分布</b>
           ${COUNTRY_SUMMARY:-暂无国家/地区统计}

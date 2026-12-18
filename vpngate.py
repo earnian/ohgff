@@ -1367,9 +1367,9 @@ def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]
     log("EDGE POOL", f"入口池合并完成，共 {len(combined)} 个候选端点")
     if cfg.probe_edges and not _is_loopback_url(cfg.worker_base):
         probed = probe_edge_hosts(combined, cfg.edge_probe_timeout)
-        if probed:
-            return probed
-        log("EDGE POOL", "本轮探活未找到可确认的 CF 入口，回退原始候选池")
+        if not probed:
+            log("EDGE POOL", "本轮没有可确认的 CF 入口，不回退未验证域名")
+        return probed
     return combined
 
 

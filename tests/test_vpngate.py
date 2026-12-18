@@ -155,11 +155,13 @@ def test_to_sstp_nodes_keeps_full_domain_and_skips_missing_proto():
             "country_long": "Japan",
             "country_short": "JP",
             "config_b64": b64("proto tcp\nremote 1.1.1.2 443\n"),
+            "_source_ids": ["S1", "S4"],
         },
     ]
     nodes = vpngate.to_sstp_nodes(rows)
     assert len(nodes) == 1
     assert nodes[0].host == "public-vpn-10.opengw.net"
+    assert nodes[0].source_ids == ("S1", "S4")
 
 
 def test_parse_mirror_json_reads_servers():
@@ -197,7 +199,7 @@ def test_dedupe_and_prioritize():
     ]
     unique = vpngate.dedupe_nodes(nodes)
     assert len(unique) == 3
-    assert unique[1].source_ids == ("S1", "S3")
+    assert unique[0].source_ids == ("S1", "S3")
     ordered = vpngate.prioritize(unique)
     assert [n.host for n in ordered] == ["c.opengw.net", "b.opengw.net", "a.opengw.net"]
 
@@ -439,4 +441,20 @@ def test_build_edge_probe_request_uses_real_http_crlf():
     assert b"Host: cloudflare.com\r\n" in request
     assert request.endswith(b"\r\n\r\n")
     assert b"\\r\\n" not in request
+
+
+def test_probe_edge_hosts_preserves_configured_order(monkeypatch):
+    endpoint_latencies = {
+        "first.example.com:443": 900,
+        "second.example.com:443": 5,
+        "third.example.com:8443": 30,
+    }
+
+    def fake_probe(endpoint, timeout):
+        _host, port = vpngate.split_host_port(endpoint)
+        return endpoint, port, True, endpoint_latencies[endpoint]
+
+    monkeypatch.setattr(vpngate, "probe_one_edge", fake_probe)
+    endpoints = list(endpoint_latencies)
+    assert vpngate.probe_edge_hosts(endpoints, 1.0) == endpoints
 
